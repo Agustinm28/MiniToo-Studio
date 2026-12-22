@@ -3,7 +3,7 @@
 //! Linux reads `/proc` and `/sys` (and runs `nvidia-smi` when there is no AMD GPU); other systems
 //! use the `sysinfo` crate. Sampling runs on the blocking pool, never on the controller loop.
 
-use super::{LiveMode, ModeCx, ModeMsg};
+use super::{LiveMode, ModeCommand, ModeCx, ModeMsg, ModeView};
 use crate::canvas::{r, Align, Canvas};
 use crate::color::Color;
 use crate::fonts::FontSpec;
@@ -14,6 +14,8 @@ use std::time::Duration;
 const TICK: u64 = 1;
 const EVERY: Duration = Duration::from_secs(2);
 const HISTORY: usize = 48;
+/// What can be shown or hidden.
+pub const PARTS: [&str; 6] = ["cpu", "gpu", "ram", "vram", "temps", "graph"];
 
 /// One reading of the sensors.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,6 +60,8 @@ pub struct SystemMonitor {
     mem_total: f64,
     vram: Option<(f64, f64)>,
     history: VecDeque<f64>,
+    /// [`PARTS`] the user does not want
+    hidden: Vec<String>,
 }
 
 impl Default for SystemMonitor {
@@ -78,6 +82,7 @@ impl SystemMonitor {
             mem_total: 0.0,
             vram: None,
             history: VecDeque::new(),
+            hidden: Vec::new(),
         }
     }
 
@@ -111,33 +116,45 @@ impl SystemMonitor {
         }
     }
 
+    fn shown(&self, part: &str) -> bool {
+        !self.hidden.iter().any(|h| h == part)
+    }
+
     pub fn frame(&self, now: chrono::NaiveDateTime) -> Frame {
         let mut c = Canvas::device();
         c.fill(Color::hex(0x0a0e16));
         c.text(r(8.0, 2.0, 100.0, 18.0), Align::LEFT, tr!("sysmon.header"), FontSpec::bold(12.0), Color::WHITE);
         c.text(r(100.0, 2.0, 52.0, 18.0), Align::RIGHT, &crate::i18n::time_hm(&now), FontSpec::sans(10.0), Color::hex(0x96a0b4));
 
-        let temp = |t: Option<f64>| t.filter(|t| *t >= 0.0).map(|t| format!("  {}°", t.round() as i64)).unwrap_or_default();
-        let mut rows: Vec<(&str, String, f64, Color)> =
-            vec![("CPU", format!("{}%{}", self.cpu.round() as i64, temp(self.cpu_temp)), self.cpu / 100.0, Color::hex(0x5ac878))];
-        if let Some(g) = self.gpu.filter(|g| *g >= 0.0) {
+        let temp = |t: Option<f64>| t.filter(|t| *t >= 0.0 && self.shown("temps")).map(|t| format!("  {}°", t.round() as i64)).unwrap_or_default();
+        let mut rows: Vec<(&str, String, f64, Color)> = Vec::new();
+        if self.shown("cpu") {
+            rows.push(("CPU", format!("{}%{}", self.cpu.round() as i64, temp(self.cpu_temp)), self.cpu / 100.0, Color::hex(0x5ac878)));
+        }
+        if let Some(g) = self.gpu.filter(|g| *g >= 0.0 && self.shown("gpu")) {
             rows.push(("GPU", format!("{}%{}", g.round() as i64, temp(self.gpu_temp)), g / 100.0, Color::hex(0xf0aa3c)));
         }
         let ram = if self.mem_total > 0.0 { self.mem_used / self.mem_total } else { 0.0 };
-        rows.push(("RAM", format!("{}/{}G", gb(self.mem_used), gb(self.mem_total)), ram, Color::hex(0x6e96f0)));
-        if let Some((used, total)) = self.vram.filter(|(_, t)| *t > 0.0) {
+        if self.shown("ram") {
+            rows.push(("RAM", format!("{}/{}G", gb(self.mem_used), gb(self.mem_total)), ram, Color::hex(0x6e96f0)));
+        }
+        if let Some((used, total)) = self.vram.filter(|(_, t)| *t > 0.0 && self.shown("vram")) {
             rows.push(("VRAM", format!("{}/{}G", gb(used), gb(total)), used / total, Color::hex(0xb478e6)));
         }
         let text = Color::hex(0xc8cddc);
+        // hidden parts leave room for larger rows
+        let room = if self.shown("graph") { 88.0 } else { 104.0 };
+        let step = if self.hidden.is_empty() { 22.0 } else { (room / rows.len().max(1) as f32).clamp(22.0, 34.0) };
+        let (size, line, thick) = if step >= 28.0 { (12.0, 16.0, 9.0) } else { (9.0, 12.0, 5.0) };
         let mut y = 22.0;
         for (name, value, v, color) in rows {
-            c.text(r(8.0, y, 60.0, 12.0), Align::LEFT, name, FontSpec::bold(9.0), text);
-            c.text(r(60.0, y, 92.0, 12.0), Align::RIGHT, &value, FontSpec::sans(9.0), text);
-            bar(&mut c, 8.0, y + 13.0, 144.0, 5.0, v, color);
-            y += 22.0;
+            c.text(r(8.0, y, 60.0, line), Align::LEFT, name, FontSpec::bold(size), text);
+            c.text(r(60.0, y, 92.0, line), Align::RIGHT, &value, FontSpec::sans(size), text);
+            bar(&mut c, 8.0, y + line + 1.0, 144.0, thick, v, color);
+            y += step;
         }
         // CPU history sparkline along the bottom
-        if self.history.len() > 1 {
+        if self.shown("graph") && self.history.len() > 1 {
             let (x0, w, top, h) = (8.0, 144.0, 110.0, 14.0);
             let pts: Vec<(f32, f32)> = self
                 .history
@@ -195,6 +212,7 @@ impl LiveMode for SystemMonitor {
 
     fn start(&mut self, cx: &mut ModeCx) {
         self.history.clear();
+        self.hidden = cx.settings.list("sysmon/hidden");
         // a sample still running when the mode stopped never came back
         if self.sampler.is_none() {
             self.sampler = Some(Sampler::default());
@@ -222,6 +240,21 @@ impl LiveMode for SystemMonitor {
         self.sampler = Some(sampler);
         self.apply(&reading);
         self.render(cx);
+    }
+
+    fn command(&mut self, cx: &mut ModeCx, cmd: ModeCommand) {
+        if let ModeCommand::SysmonShow(part, on) = cmd {
+            self.hidden.retain(|h| *h != part);
+            if !on {
+                self.hidden.push(part);
+            }
+            cx.settings.set_list("sysmon/hidden", &self.hidden);
+            self.render(cx);
+        }
+    }
+
+    fn view(&self) -> ModeView {
+        ModeView::Sysmon(self.hidden.clone())
     }
 }
 
@@ -411,6 +444,10 @@ mod tests {
         assert_eq!(f.pixel(0, 0), [0x0a, 0x0e, 0x16]);
         // CPU bar filled at 60%
         assert_eq!(f.pixel(20, 37), [0x5a, 0xc8, 0x78]);
+        // without the CPU the RAM takes its place, larger
+        m.hidden = vec!["cpu".into(), "graph".into()];
+        let f = m.frame(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(0, 46, 0).unwrap());
+        assert_eq!(f.pixel(20, 43), [0x6e, 0x96, 0xf0]);
         assert_eq!(m.status(), "CPU 60%  ·  RAM 4.7 ГБ");
     }
 

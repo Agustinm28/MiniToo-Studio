@@ -51,10 +51,12 @@ fn main() {
         }
         Some("tray") => {
             let state = |screen: Color, claude: bool, streaming: bool| tray::TrayState {
+                icon: minitoo::api::TrayIcon::default(),
                 screen,
                 tooltip: format!("MiniToo Studio\nКолонка: проверка\nРежим: probe\nClaude: {claude}"),
                 claude_mode: claude,
                 streaming,
+                menu: Default::default(),
             };
             let on = Arc::new(|a| println!("tray action: {a:?}"));
             match tray::Tray::spawn(&h, state(Color::hex(0xd97757), false, false), on) {
@@ -71,7 +73,7 @@ fn main() {
         }
         Some("icon") => {
             let out = args.get(1).map(String::as_str).unwrap_or("icon.png");
-            tray::icon_rgba(Color::hex(0xd97757), 64).save(out).unwrap();
+            tray::icon_rgba(minitoo::api::TrayIcon::Classic, Color::hex(0xd97757), 64).save(out).unwrap();
             println!("saved {out}");
         }
         _ => eprintln!("usage: dbus_probe notify|screensaver|bluez [MAC]|tray|icon OUT.png"),

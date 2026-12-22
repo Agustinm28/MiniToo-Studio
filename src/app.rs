@@ -8,6 +8,7 @@ use crate::claude::{self, ClaudeMonitor, ClaudeState};
 use crate::faces;
 use crate::frame::{Content, Frame};
 use crate::gallery::{Gallery, ItemSettings};
+use crate::api::{AppRule, HOTKEYS, RuleSettings, Until, VOLUME_MAX};
 use crate::http::{self, Response};
 use crate::live::{ModeEvent, ModeHost, Services, HostEffects};
 use crate::media::{self, Animation};
@@ -43,6 +44,47 @@ pub enum TimerKind {
     GallerySave,
     ClaudeExpire,
     Battery,
+    #[cfg(windows)]
+    SoundLinks,
+    Night,
+    Volume,
+    #[cfg(windows)]
+    Foreground,
+}
+
+/// The program in front, see `check_foreground`.
+#[derive(Default)]
+struct Front {
+    program: String,
+    /// seen once, not in force yet
+    next: String,
+    /// the user chose something else to show while this program is in front
+    skip: bool,
+    programs: Vec<String>,
+    /// programs playing something in the last two checks: a gap between songs is no stop
+    playing: [Vec<String>; 2],
+    asking: bool,
+}
+
+/// Which way the sound of the computer goes to the speaker (Windows).
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct SoundRoute {
+    /// the user's choice, kept in the settings: USB, or else Bluetooth; `None` moves nothing
+    usb: Option<bool>,
+    keep: crate::api::KeepOutput,
+    /// checks left that enforce the choice. Windows picks an output of its own when one comes or
+    /// goes; after that a change in its settings is respected until the next connection.
+    settle: u8,
+    /// checks in a row without any link
+    missing: u8,
+    fallback: bool,
+    /// the fallback is still to be announced on the speaker
+    announce: bool,
+}
+
+impl SoundRoute {
+    const SETTLE: u8 = 3;
 }
 
 /// What to do once an image finished loading.
@@ -68,11 +110,22 @@ pub enum Msg {
     Capture(capture::CaptureEvent),
     Notification(Result<notifications::DesktopNotification, String>),
     ScreenLock(bool),
+    #[cfg(windows)]
+    Session(crate::platform::session::SessionEvent, std::sync::mpsc::Sender<()>),
     Battery(bluez::BatteryInfo),
+    #[cfg(windows)]
+    SoundLinks(crate::api::SoundLinks, Option<String>),
+    #[cfg(windows)]
+    Hotkey(usize),
+    #[cfg(windows)]
+    Playing(Vec<String>),
+    #[cfg(windows)]
+    WindowsVolume(Option<f32>),
     AudioConnect(Result<(), String>),
     SoundPlayed(Result<(), String>),
     Discovered(Result<Vec<(String, String)>, String>),
     GalleryThumb(String, Option<Frame>),
+    RuleImage(String, Result<(Vec<Frame>, u32), String>),
     FolderThumb(PathBuf, Option<Frame>),
     ImageLoaded { req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, then: AfterLoad },
     Rendered { req: u64, key: RenderKey, frames: Vec<Frame>, speed: u32, send: bool },
@@ -160,6 +213,8 @@ pub struct Controller {
     mode: DisplayMode,
     active_live: Option<&'static str>,
     overlay_active: bool,
+    /// that is the volume card
+    volume_card: bool,
     interrupted: bool,
     away: bool,
     device_content: Option<Content>,
@@ -188,6 +243,13 @@ pub struct Controller {
     /// chosen sound per state (`sound::variants` id or `sound::OFF`)
     sound_variants: HashMap<ClaudeState, String>,
     sound: sound::Player,
+    sound_links: crate::api::SoundLinks,
+    /// 0..1, the output Windows plays on
+    windows_volume: Option<f32>,
+    /// the last volume set over the data link
+    volume_asked: u8,
+    sound_route: SoundRoute,
+    autostart: bool,
     /// what the last status sound was for: the aggregate state and, while alerting, which
     /// sessions ask what (another question sounds again)
     sound_key: (ClaudeState, Vec<(String, String)>),
@@ -232,6 +294,38 @@ pub struct Controller {
     notify_guard: Option<notifications::MonitorGuard>,
     away_enabled: bool,
     away_brightness: u8,
+    night: crate::api::Night,
+    /// it is night and the user did not touch the screen since it fell
+    night_on: bool,
+    night_skip: bool,
+    /// we turned the screen off (kept in the settings: the speaker stays off if we quit)
+    night_off: bool,
+    app_rules: Vec<AppRule>,
+    system_rules: Vec<AppRule>,
+    /// what the "start" or "wake" rule asks for once the speaker is connected; until when
+    arrival: Option<(RuleSettings, Option<Instant>)>,
+    locked: bool,
+    asleep: bool,
+    /// Windows waits for this to be dropped before it ends the session
+    session_end: Option<std::sync::mpsc::Sender<()>>,
+    /// programs whose rules hold the screen, see `AppRule::update_held`
+    rules_held: Vec<String>,
+    /// the mode a rule shows over the chosen one, like the lock-screen clock
+    rule_live: Option<&'static str>,
+    /// what the rules in force ask for
+    rule_want: RuleSettings,
+    /// the same, less what the user has changed by hand since
+    rule_set: RuleSettings,
+    /// the screen as the user left it, and as last sent
+    screen_user: bool,
+    screen_sent: bool,
+    /// gallery id of the image a rule shows, and the image once it is loaded
+    rule_image: Option<(String, Option<Content>)>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    front: Front,
+    hotkeys_failed: Vec<bool>,
+    #[cfg(windows)]
+    hotkeys: Option<crate::platform::hotkeys::Hotkeys>,
 
     tray: Option<tray::Tray>,
     tray_state: Option<tray::TrayState>,
@@ -373,6 +467,7 @@ impl Controller {
             mode: DisplayMode::Idle,
             active_live: None,
             overlay_active: false,
+            volume_card: false,
             interrupted: false,
             away: false,
             device_content: None,
@@ -398,6 +493,21 @@ impl Controller {
                 .map(|&s| (s, sound::resolve(s, &settings.string(&format!("claude/sound/{}", s.id()), "")).to_string()))
                 .collect(),
             sound: sound::Player::default(),
+            sound_links: Default::default(),
+            windows_volume: None,
+            volume_asked: VOLUME_MAX,
+            #[cfg(windows)]
+            autostart: crate::platform::autostart::enabled(),
+            #[cfg(not(windows))]
+            autostart: false,
+            sound_route: SoundRoute {
+                usb: match settings.string("device/soundOutput", "").as_str() {
+                    "usb" => Some(true),
+                    "bluetooth" => Some(false),
+                    _ => None,
+                },
+                ..Default::default()
+            },
             sound_key: (ClaudeState::Chilling, Vec::new()),
             sound_error: None,
             scene_minutes: settings.int_in("claude/sceneMinutes", 5, 0, 120) as u32,
@@ -434,6 +544,33 @@ impl Controller {
             notify_guard: None,
             away_enabled: settings.bool("away/enabled", true),
             away_brightness: settings.int_in("away/brightness", 15, 0, 100) as u8,
+            night: crate::api::Night {
+                enabled: settings.bool("night/enabled", false),
+                from: settings.int_in("night/from", 23 * 60, 0, 1439) as u16,
+                to: settings.int_in("night/to", 7 * 60, 0, 1439) as u16,
+                brightness: settings.int_in("night/brightness", 5, 0, 100) as u8,
+            },
+            night_on: false,
+            night_skip: false,
+            night_off: settings.bool("night/screenOff", false),
+            system_rules: settings.list("live/systemRules").iter().filter_map(|r| AppRule::parse(r)).collect(),
+            arrival: None,
+            locked: false,
+            asleep: false,
+            session_end: None,
+            app_rules: settings.list("live/appRules").iter().filter_map(|r| AppRule::parse(r)).collect(),
+            // a rule that never gives the screen back also outlives the app
+            rules_held: settings.opt_string("live/ruleHeld").into_iter().collect(),
+            rule_live: None,
+            rule_want: RuleSettings::default(),
+            rule_set: RuleSettings::default(),
+            screen_user: true,
+            screen_sent: !settings.bool("night/screenOff", false),
+            rule_image: None,
+            front: Front::default(),
+            hotkeys_failed: vec![false; HOTKEYS.len()],
+            #[cfg(windows)]
+            hotkeys: None,
             tray: None,
             tray_state: None,
             language_used: crate::i18n::current().code.clone(),
@@ -474,6 +611,7 @@ impl Controller {
             c.stop();
         }
         self.notify_guard = None;
+        self.leave(if self.session_end.is_some() { "shutdown" } else { "quit" });
         self.worker.shutdown();
     }
 
@@ -514,6 +652,22 @@ impl Controller {
         screensaver::spawn_watch(&self.rt, Arc::new(move |active| {
             let _ = tx.send(Msg::ScreenLock(active));
         }));
+        #[cfg(windows)]
+        if self.opts.connect {
+            use crate::platform::session::{SessionEvent, spawn_watch};
+            let tx = self.tx.clone();
+            spawn_watch(move |e| {
+                let (done, wait) = std::sync::mpsc::channel();
+                if tx.send(Msg::Session(e, done)).is_ok() && e != SessionEvent::Wake {
+                    let _ = wait.recv_timeout(Duration::from_secs(4));
+                }
+                if e == SessionEvent::Sleep {
+                    // ponytail: time for the worker to send it; Windows gives 2 s
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+            });
+        }
+        self.arrival = self.system_rule("start").map(|r| (r.set, None));
         if self.notify_enabled {
             self.start_notifications();
         }
@@ -521,6 +675,13 @@ impl Controller {
             self.spawn_tray();
         }
         self.start_timer(TimerKind::Battery, 1000);
+        #[cfg(windows)]
+        self.start_timer(TimerKind::SoundLinks, 100);
+        #[cfg(windows)]
+        self.start_timer(TimerKind::Foreground, 1000);
+        self.check_night();
+        self.start_timer(TimerKind::Night, 10_000);
+        self.start_hotkeys();
         self.start_timer(TimerKind::ClaudeExpire, 10_000);
         self.hooks = claude::hooks_state(self.port);
         self.load_faces();
@@ -539,7 +700,17 @@ impl Controller {
             self.set_claude_mode(true);
         }
         let live = self.settings.opt_string("live/onStart").unwrap_or_default();
-        if self.settings.bool("live/rotationOnStart", false) && self.rotation.count() > 0 {
+        let view = self.system_rule("start").filter(|r| r.mode != AppRule::KEEP_VIEW);
+        if let Some(rule) = view {
+            match rule.image() {
+                Some(id) => {
+                    if let Some(p) = self.gallery.file_path(id) {
+                        self.open_image(p, AfterLoad::Send(None));
+                    }
+                }
+                None => self.show_live(&rule.mode),
+            }
+        } else if self.settings.bool("live/rotationOnStart", false) && self.rotation.count() > 0 {
             let fx = self.rotation.start(&live);
             self.apply_rotation(fx);
         } else if !live.is_empty() {
@@ -630,8 +801,18 @@ impl Controller {
                     self.notify_error = Some(e);
                 }
             },
-            Msg::ScreenLock(active) => self.set_away(active),
+            Msg::ScreenLock(active) => {
+                self.locked = active;
+                self.set_away(active);
+                self.show_held_rule();
+            }
+            #[cfg(windows)]
+            Msg::Session(e, done) => self.on_session(e, done),
             Msg::Battery(info) => self.on_battery(info),
+            #[cfg(windows)]
+            Msg::SoundLinks(l, default) => self.on_sound_links(l, default),
+            #[cfg(windows)]
+            Msg::Hotkey(i) => self.on_hotkey(i),
             Msg::AudioConnect(r) => {
                 match r {
                     Ok(()) => self.add_log(tr!("log.audio_connected")),
@@ -661,6 +842,27 @@ impl Controller {
                     self.gallery_changed = true;
                 }
             }
+            #[cfg(windows)]
+            Msg::WindowsVolume(v) => self.windows_volume = v,
+            #[cfg(windows)]
+            Msg::Playing(list) => {
+                self.front.asking = false;
+                self.front.playing.swap(0, 1);
+                self.front.playing[0] = list;
+            }
+            Msg::RuleImage(id, result) => match (result, &mut self.rule_image) {
+                (Ok((frames, speed)), Some((want, content))) if *want == id => {
+                    *content = Some(Content::new(frames, speed));
+                    if !self.away {
+                        self.restore_content();
+                    }
+                }
+                (Err(e), _) => {
+                    let name = self.gallery.entry(&id).map(|e| e.name.clone()).unwrap_or(id);
+                    self.add_log(tr!("app.open_failed", file = name, error = e));
+                }
+                _ => {}
+            },
             Msg::FolderThumb(path, frame) => {
                 if let Some(f) = frame {
                     self.gallery.store_folder_thumb(&path, f);
@@ -689,6 +891,9 @@ impl Controller {
                     self.set_claude_mode(on);
                 }
                 tray::TrayAction::StopStream => self.set_streaming(false),
+                tray::TrayAction::ToggleScreen => self.command(Command::ScreenOnOff(!self.screen_sent)),
+                tray::TrayAction::ShowMode(id) => self.command(Command::ShowLive(id.to_string())),
+                tray::TrayAction::Sound(usb) => self.switch_sound(usb),
                 tray::TrayAction::Quit => self.quit = true,
             },
             Msg::HttpBound(port, r) => match r {
@@ -749,6 +954,29 @@ impl Controller {
                     self.sessions_changed();
                 }
                 self.start_timer(TimerKind::ClaudeExpire, 10_000);
+            }
+            TimerKind::Volume => {
+                // not between the parts of a picture on its way
+                if self.conn == Conn::Connected && self.inflight == 0 {
+                    self.command_bytes(0x09, vec![]);
+                }
+                self.start_timer(TimerKind::Volume, 1000);
+            }
+            TimerKind::Night => {
+                self.check_night();
+                self.start_timer(TimerKind::Night, 10_000);
+            }
+            #[cfg(windows)]
+            TimerKind::Foreground => {
+                self.check_foreground();
+                let tx = self.tx.clone();
+                self.rt.spawn_blocking(move || tx.send(Msg::WindowsVolume(crate::platform::win_audio::volume())));
+                self.start_timer(TimerKind::Foreground, 1000);
+            }
+            #[cfg(windows)]
+            TimerKind::SoundLinks => {
+                self.check_sound_links();
+                self.start_timer(TimerKind::SoundLinks, 2000);
             }
             TimerKind::Battery => {
                 let mac = self.mac.clone();
@@ -828,10 +1056,15 @@ impl Controller {
                     LinkState::Connected => Conn::Connected,
                 };
                 if s == LinkState::Connected {
+                    self.sound_route.settle = SoundRoute::SETTLE;
+                    // once the speaker tells its volume, that of the rules is set (or given back) again
+                    self.device_info.remove("volume");
+                    self.rule_want.volume = Some(u8::MAX);
+                    self.arrive();
                     self.query_device_info();
                     // the speaker keeps whatever brightness it had (say, the lock-screen 15% of an
                     // app that quit while locked): set ours
-                    self.send_brightness(if self.away { self.away_brightness } else { self.brightness });
+                    self.apply_brightness();
                 }
             }
             WorkerEvent::Log(l) => self.add_log(l),
@@ -856,6 +1089,149 @@ impl Controller {
         self.command_bytes(0xbd, vec![0x18]);
     }
 
+    /// The brightness for now: the user's, less while locked or at night.
+    fn apply_brightness(&mut self) {
+        if self.conn != Conn::Connected {
+            return; // done on connection
+        }
+        let rule = self.rule_set.screen;
+        let off = rule.map_or(self.night_on && self.night.brightness == 0, |on| !on);
+        let on = !off && rule.unwrap_or(self.screen_user);
+        if off || rule.is_some() || on != self.screen_sent {
+            self.send_screen(on);
+        }
+        if off != self.night_off {
+            self.night_off = off;
+            self.settings.set_bool("night/screenOff", off);
+        }
+        if !off {
+            let lock_rule = self.lock_rule().brightness.is_some();
+            let v = if self.away && !lock_rule { self.away_brightness } else { self.rule_set.brightness.unwrap_or(self.brightness) };
+            // a rule may keep the screen on in a night that would turn it off
+            let dim = self.night_on && self.night.brightness > 0;
+            self.send_brightness(if dim { v.min(self.night.brightness) } else { v });
+        }
+    }
+
+    fn send_screen(&mut self, on: bool) {
+        self.screen_sent = on;
+        self.send_json(json!({"Command": "Channel/OnOffScreen", "OnOff": if on { 1 } else { 0 }}));
+        self.set_info("screenOn", json!(on));
+    }
+
+    /// The speaker over Bluetooth is the output of Windows: its volume and that of Windows are
+    /// one, kept the same by the Bluetooth audio link.
+    fn one_volume(&self) -> bool {
+        self.sound_links.on_bluetooth && self.windows_volume.is_some()
+    }
+
+    fn speaker_volume(&self) -> Option<u8> {
+        if self.one_volume() {
+            return self.windows_volume.map(|v| (v * VOLUME_MAX as f32).round() as u8);
+        }
+        let told = self.device_info.get("volume")?.as_i64()?.clamp(0, 15) as u8;
+        // asked over the data link, it says 15 for the top two steps
+        Some(match told {
+            15 if self.volume_asked == 15 => 15,
+            15 => VOLUME_MAX,
+            v => v,
+        })
+    }
+
+    fn set_volume(&mut self, v: u8) {
+        let v = v.min(VOLUME_MAX);
+        self.volume_asked = v;
+        let level = v as f32 / VOLUME_MAX as f32;
+        let v = v.min(15); // the command takes no more
+        self.command_bytes(0x08, vec![v]);
+        self.command_bytes(0x09, vec![]);
+        self.set_info("volume", json!(v));
+        #[cfg(windows)]
+        if self.one_volume() {
+            self.set_windows_volume(level);
+        }
+        #[cfg(not(windows))]
+        let _ = level;
+        // and over AVRCP, or the next sync of the audio link sets the old volume back
+        let mac = self.mac.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = bluez::set_volume(mac, v).await {
+                log::debug!("AVRCP volume: {e}");
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn set_windows_volume(&mut self, level: f32) {
+        self.windows_volume = Some(level);
+        self.rt.spawn_blocking(move || {
+            if let Err(e) = crate::platform::win_audio::set_volume(level) {
+                log::debug!("Windows volume: {e}");
+            }
+        });
+    }
+
+    /// Follows what the rules in force ask for; what they changed goes back when they end,
+    /// unless the user has changed it since.
+    fn follow_rule_settings(&mut self, want: RuleSettings) {
+        let known = self.device_info.contains_key("volume");
+        let volume = self.speaker_volume().filter(|_| known).map(i64::from);
+        let (true, Some(volume)) = (self.conn == Conn::Connected, volume) else { return };
+        if want == self.rule_want {
+            return;
+        }
+        let old = std::mem::replace(&mut self.rule_want, want);
+        if want.volume != old.volume {
+            // kept in the settings: the app may quit while a rule is in force
+            let before = self.settings.int_in("live/volumeBefore", -1, -1, VOLUME_MAX as i64);
+            let ours = self.settings.int_in("live/volumeSet", -1, -1, VOLUME_MAX as i64) == volume;
+            let original = if before >= 0 && ours { before } else { volume };
+            match want.volume {
+                Some(v) => {
+                    self.settings.set_int("live/volumeBefore", original);
+                    self.settings.set_int("live/volumeSet", v as i64);
+                    self.set_volume(v);
+                }
+                None => {
+                    self.settings.set_int("live/volumeBefore", -1);
+                    self.settings.set_int("live/volumeSet", -1);
+                    if original != volume {
+                        self.set_volume(original as u8);
+                    }
+                }
+            }
+        }
+        if want.brightness != old.brightness {
+            self.rule_set.brightness = want.brightness;
+        }
+        if want.screen != old.screen {
+            self.rule_set.screen = want.screen;
+        }
+        if want.brightness != old.brightness || want.screen != old.screen {
+            self.apply_brightness();
+        }
+    }
+
+    fn check_night(&mut self) {
+        use chrono::Timelike;
+        let now = Local::now();
+        let night = self.night.covers((now.hour() * 60 + now.minute()) as u16);
+        self.night_skip &= night;
+        let on = night && !self.night_skip;
+        if on != self.night_on {
+            self.night_on = on;
+            self.apply_brightness();
+        }
+    }
+
+    /// The user set the screen by hand at night: leave it so until the next one.
+    fn skip_night(&mut self) {
+        if self.night_on {
+            self.night_skip = true;
+            self.night_on = false;
+        }
+    }
+
     fn send_brightness(&self, v: u8) {
         self.command_bytes(0x74, vec![v]);
         self.send_json(json!({"Brightness": v, "Command": "Channel/SetBrightness"}));
@@ -876,7 +1252,14 @@ impl Controller {
                 self.set_info("heartbeat", json!(protocol::hex(&f.data)));
                 interesting = false;
             }
-            0x09 => self.set_info("volume", json!(byte(0))),
+            0x09 => {
+                let told = json!(byte(0));
+                interesting = self.device_info.get("volume") != Some(&told);
+                if interesting && byte(0) < 15 {
+                    self.volume_asked = VOLUME_MAX; // moved on the speaker: its next 15 is the top
+                }
+                self.set_info("volume", told);
+            }
             0x0b => self.set_info("playing", json!(byte(0) == 1)),
             0x13 => self.set_info("workMode", json!(byte(0))),
             0x15 => self.set_info("sdCard", json!(byte(0))),
@@ -959,7 +1342,275 @@ impl Controller {
         if self.away {
             return self.modes.static_id("clock");
         }
+        if self.covered() {
+            return self.rule_live;
+        }
         if self.mode == DisplayMode::Live { self.active_live } else { None }
+    }
+
+    /// Something is shown over the chosen mode: the lock-screen clock or what an app rule shows.
+    fn covered(&self) -> bool {
+        self.away || self.rule_live.is_some() || self.rule_image.is_some()
+    }
+
+    fn set_rule_shown(&mut self, id: Option<&'static str>, image: Option<String>) {
+        if id == self.rule_live && image.as_ref() == self.rule_image.as_ref().map(|(i, _)| i) {
+            return;
+        }
+        self.save_idle_content();
+        let sessions = self.claude.sessions();
+        let old = std::mem::replace(&mut self.rule_live, id);
+        if let Some(id) = id {
+            let fx = self.modes.acquire(id, &mut self.settings, &sessions);
+            self.handle_fx(id, HostEffects { device_changed: false, ..fx });
+            self.screen.paused = true;
+        }
+        self.live_pending = false;
+        self.rule_image = image.map(|id| (id, None));
+        if self.rule_image.is_some() {
+            self.screen.paused = true;
+            self.load_rule_image();
+        }
+        if !self.away {
+            self.restore_content();
+        }
+        if let Some(old) = old {
+            self.modes.release(old, &mut self.settings, &sessions);
+        }
+        self.apply_claude_state();
+    }
+
+    /// Loads the image as the editor left it; until then the screen stays as it is.
+    fn load_rule_image(&self) {
+        let Some((id, _)) = self.rule_image.clone() else { return };
+        let Some(path) = self.gallery.file_path(&id) else { return };
+        let settings = self.gallery.entry(&id).and_then(|e| e.settings);
+        let tx = self.tx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = media::load(&path, media::MAX_LOAD_FRAMES).map(|a| match settings {
+                Some(s) => media::device_frames(&a, s.crop, s.fit, s.pixel_art),
+                None => media::device_frames(&a, media::default_crop(a.width, a.height), Fit::Crop, media::auto_pixel_art(a.width, a.height)),
+            });
+            let _ = tx.send(Msg::RuleImage(id, result));
+        });
+    }
+
+    /// The user chose what to show: the rule of the program in front waits for the next switch.
+    fn skip_rule(&mut self) {
+        self.front.skip = true;
+        self.rules_held.clear();
+        self.show_held_rule();
+    }
+
+    fn app_rules_changed(&mut self) {
+        let list: Vec<String> = self.app_rules.iter().map(AppRule::serialize).collect();
+        self.settings.set_list("live/appRules", &list);
+        #[cfg(windows)]
+        self.apply_app_rules();
+    }
+
+    fn system_rule(&self, event: &str) -> Option<AppRule> {
+        self.system_rules.iter().find(|r| r.program == event).cloned()
+    }
+
+    /// What the "lock" rule asks for, while the computer is locked.
+    fn lock_rule(&self) -> RuleSettings {
+        self.system_rule("lock").filter(|_| self.locked).map(|r| r.set).unwrap_or_default()
+    }
+
+    fn system_rules_changed(&mut self) {
+        let list: Vec<String> = self.system_rules.iter().map(AppRule::serialize).collect();
+        self.settings.set_list("live/systemRules", &list);
+    }
+
+    /// The "start" or "wake" rule: its values become the user's.
+    fn arrive(&mut self) {
+        let Some((set, until)) = self.arrival.take() else { return };
+        if until.is_some_and(|t| Instant::now() > t) {
+            return;
+        }
+        if let Some(v) = set.brightness {
+            self.brightness = v;
+            self.settings.set_int("device/brightness", v as i64);
+        }
+        if let Some(on) = set.screen {
+            self.screen_user = on;
+            self.screen_sent = !on; // the speaker may differ from what we last sent
+        }
+        if let Some(v) = set.volume {
+            // nothing to give back from before
+            self.settings.set_int("live/volumeBefore", -1);
+            self.settings.set_int("live/volumeSet", -1);
+            self.set_volume(v);
+        }
+    }
+
+    /// The rule for sleep, shutdown or quitting. The user's own values stay as they are.
+    fn leave(&mut self, event: &str) {
+        let Some(set) = self.system_rule(event).map(|r| r.set).filter(|_| self.conn == Conn::Connected) else { return };
+        if let Some(v) = set.volume {
+            self.command_bytes(0x08, vec![v.min(15)]);
+        }
+        if let Some(v) = set.brightness {
+            self.send_brightness(v);
+        }
+        if let Some(on) = set.screen {
+            self.send_screen(on);
+            // the next start turns it on again
+            self.settings.set_bool("night/screenOff", !on);
+        }
+        if set.power_off {
+            self.command_bytes(protocol::POWER_OFF, vec![]);
+        }
+    }
+
+    #[cfg(windows)]
+    fn on_session(&mut self, e: crate::platform::session::SessionEvent, done: std::sync::mpsc::Sender<()>) {
+        use crate::platform::session::SessionEvent;
+        match e {
+            SessionEvent::End => {
+                self.session_end = Some(done);
+                self.quit = true;
+            }
+            SessionEvent::Sleep if !self.asleep => {
+                self.asleep = true;
+                self.leave("sleep");
+            }
+            SessionEvent::Wake if self.asleep => {
+                self.asleep = false;
+                // now, if the link survived, and again once it is back
+                let arrival = self.system_rule("wake").map(|r| (r.set, Some(Instant::now() + Duration::from_secs(120))));
+                self.arrival = arrival;
+                if self.conn == Conn::Connected {
+                    self.arrive();
+                    self.apply_brightness();
+                    self.arrival = arrival;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn show_held_rule(&mut self) {
+        let (rule, mut set) = AppRule::in_force(&self.rules_held, &self.app_rules);
+        let lock = self.lock_rule();
+        set.volume = lock.volume.or(set.volume);
+        set.brightness = lock.brightness.or(set.brightness);
+        set.screen = lock.screen.or(set.screen);
+        let id = rule.and_then(|r| self.modes.static_id(&r.mode));
+        let image = rule.and_then(|r| r.image()).filter(|i| self.gallery.entry(i).is_some()).map(String::from);
+        self.set_rule_shown(id, image);
+        self.follow_rule_settings(set);
+        let lasting = |p: &&String| self.app_rules.iter().any(|r| r.program == **p && r.until == Until::Never);
+        let lasting = self.rules_held.iter().rev().find(lasting).cloned().unwrap_or_default();
+        if self.settings.string("live/ruleHeld", "") != lasting {
+            self.settings.set_string("live/ruleHeld", &lasting);
+        }
+    }
+
+    #[cfg(windows)]
+    fn apply_app_rules(&mut self) {
+        use crate::platform::foreground;
+        let front = self.front.program.as_str();
+        let playing = &self.front.playing;
+        AppRule::update_held(&mut self.rules_held, &self.app_rules, Some(front).filter(|_| !self.front.skip), |r| match r.until {
+            _ if playing.iter().any(|p| r.waits(p)) => false,
+            Until::Other => r.program != front,
+            Until::Minimize => !foreground::has_open_window(&r.program),
+            Until::Close => !foreground::is_running(&r.program),
+            Until::Never => false,
+        });
+        self.show_held_rule();
+    }
+
+    /// Follows the program in front. A new one counts when seen twice, so passing by does not
+    /// flicker; our own window changes nothing.
+    #[cfg(windows)]
+    fn check_foreground(&mut self) {
+        use crate::platform::foreground;
+        self.front.programs = if self.page == 2 { foreground::with_windows() } else { Vec::new() };
+        self.front.programs.retain(|p| p != "minitoo-studio");
+        if self.app_rules.is_empty() {
+            self.front.program.clear();
+            self.show_held_rule(); // the lock rule
+            return;
+        }
+        if !self.front.asking && self.app_rules.iter().any(|r| r.while_playing) {
+            self.front.asking = true;
+            let tx = self.tx.clone();
+            self.rt.spawn_blocking(move || tx.send(Msg::Playing(foreground::playing())));
+        }
+        if let Some(p) = foreground::current().filter(|p| p != "minitoo-studio") {
+            if p != self.front.program && p == self.front.next {
+                self.front.program = p.clone();
+                self.front.skip = false;
+            }
+            self.front.next = p;
+        }
+        self.apply_app_rules();
+    }
+
+    // ------------------------------------------------------------------ global shortcuts
+
+    fn hotkey_texts(&self) -> Vec<String> {
+        HOTKEYS.iter().map(|(id, default)| self.settings.string(&format!("hotkeys/{id}"), default)).collect()
+    }
+
+    fn start_hotkeys(&mut self) {
+        self.hotkeys_failed = vec![false; HOTKEYS.len()];
+        #[cfg(windows)]
+        {
+            self.hotkeys = None; // frees the old ones first
+            if self.settings.bool("hotkeys/enabled", false) {
+                let tx = self.tx.clone();
+                let (h, failed) = crate::platform::hotkeys::Hotkeys::start(&self.hotkey_texts(), move |i| {
+                    let _ = tx.send(Msg::Hotkey(i));
+                });
+                self.hotkeys = Some(h);
+                self.hotkeys_failed = failed;
+            }
+        }
+    }
+
+    /// Moves the sound now; a remembered choice follows, "don't change" stays.
+    fn switch_sound(&mut self, _usb: bool) {
+        #[cfg(windows)]
+        match self.sound_route.usb {
+            Some(_) => self.set_sound_output(Some(_usb)),
+            None => {
+                self.sound_route.keep.settle = 0;
+                self.play_over(_usb);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn on_hotkey(&mut self, i: usize) {
+        match HOTKEYS[i].0 {
+            "nextMode" if self.rotation.running() && self.rotation.count() > 1 => self.command(Command::RotationNext),
+            "nextMode" => {
+                let ids = self.modes.ids();
+                let next = self.device_live().and_then(|cur| ids.iter().position(|id| *id == cur)).map_or(0, |i| (i + 1) % ids.len());
+                self.command(Command::ShowLive(ids[next].to_string()));
+            }
+            "brighter" => self.command(Command::SetBrightness((self.brightness + 10).min(100))),
+            "dimmer" => self.command(Command::SetBrightness(self.brightness.saturating_sub(10).max(5))),
+            _ => {
+                let to_usb = !self.sound_links.on_usb;
+                let there = if to_usb { self.sound_links.usb } else { self.sound_links.bluetooth };
+                if there {
+                    self.switch_sound(to_usb);
+                }
+                let (title, text) = match (to_usb, there) {
+                    (true, true) => (tr!("sound.fallback.usb_title"), ""),
+                    (false, true) => (tr!("sound.fallback.bluetooth_title"), ""),
+                    (true, false) => (tr!("sound.fallback.bluetooth_title"), tr!("sound.fallback.bluetooth")),
+                    (false, false) => (tr!("sound.fallback.usb_title"), tr!("sound.fallback.usb")),
+                };
+                let card = notify_card::render("MiniToo Studio", title, text, notify_card::IconSource::default(), &crate::i18n::time_hm(&Local::now()));
+                self.show_overlay(card, 3000);
+            }
+        }
     }
 
     fn submit_live(&mut self) {
@@ -982,9 +1633,22 @@ impl Controller {
         self.submit(vec![frame], 1000, 9, ColorDepth::Full, false);
     }
 
+    /// The speaker shows its volume only for its own buttons. A notification, an alert of Claude
+    /// or a screen that is off matter more.
+    fn show_volume(&mut self) {
+        if self.interrupted || !self.screen_sent || (self.overlay_active && !self.volume_card) {
+            return;
+        }
+        if let Some(v) = self.speaker_volume() {
+            self.show_overlay(notify_card::volume(v, VOLUME_MAX), 1500);
+            self.volume_card = true;
+        }
+    }
+
     fn begin_overlay(&mut self, ms: u64) {
         self.save_idle_content();
         self.overlay_active = true;
+        self.volume_card = false;
         self.screen.paused = true;
         self.update_rotation_pause();
         self.start_timer(TimerKind::Overlay, ms);
@@ -992,7 +1656,7 @@ impl Controller {
 
     /// Idle sends nothing of its own: remember what the device showed before it is covered.
     fn save_idle_content(&mut self) {
-        if !self.overlay_active && !self.interrupted && !self.away {
+        if !self.overlay_active && !self.interrupted && !self.covered() {
             self.idle_content = self.device_content.clone();
         }
     }
@@ -1008,9 +1672,12 @@ impl Controller {
             self.shown_face = None;
             return;
         }
-        if self.away {
+        if self.covered() {
             self.live_pending = false;
             self.submit_live();
+            if let Some((_, Some(c))) = self.rule_image.clone().filter(|_| !self.away) {
+                self.submit(c.frames, c.speed, self.zstd_level(), ColorDepth::Full, false);
+            }
             return;
         }
         let level = self.zstd_level();
@@ -1041,7 +1708,7 @@ impl Controller {
     }
 
     fn update_rotation_pause(&mut self) {
-        let paused = self.interrupted || self.overlay_active || self.away;
+        let paused = self.interrupted || self.overlay_active || self.covered();
         if self.rotation.set_paused(paused) && self.rotation.ticking() {
             self.start_timer(TimerKind::RotationTick, 1000);
         }
@@ -1349,7 +2016,7 @@ impl Controller {
         self.claude.force_state(state, Local::now());
         self.sessions_changed();
         self.start_timer(TimerKind::StateTest, TEST_MS);
-        if self.mode == DisplayMode::Claude && !self.away {
+        if self.mode == DisplayMode::Claude && !self.covered() {
             return; // apply_claude_state shows it
         }
         self.begin_overlay(TEST_MS + 400);
@@ -1397,7 +2064,7 @@ impl Controller {
         let state = self.claude.state();
         self.play_state_sound(state);
         let claude_mode = self.mode == DisplayMode::Claude;
-        if claude_mode && !self.away {
+        if claude_mode && !self.covered() {
             if !self.overlay_active {
                 self.show_face(state);
             }
@@ -1408,7 +2075,7 @@ impl Controller {
             return;
         }
         let alerting = state == ClaudeState::Alerting;
-        if alerting && !self.interrupted && (self.mode != DisplayMode::Idle || self.away) {
+        if alerting && !self.interrupted && (self.mode != DisplayMode::Idle || self.covered()) {
             self.save_idle_content();
             self.interrupted = true;
             self.screen.paused = true;
@@ -1461,7 +2128,7 @@ impl Controller {
             let fx = self.modes.acquire("clock", &mut self.settings, &sessions);
             self.handle_fx("clock", HostEffects { device_changed: false, ..fx });
             self.screen.paused = true;
-            self.send_brightness(self.away_brightness);
+            self.apply_brightness();
             self.update_rotation_pause();
             if !self.overlay_active && !self.interrupted {
                 self.live_pending = false;
@@ -1471,7 +2138,7 @@ impl Controller {
         } else {
             self.add_log(tr!("log.screen_unlocked"));
             self.away = false;
-            self.send_brightness(self.brightness);
+            self.apply_brightness();
             if self.mode == DisplayMode::Claude {
                 self.interrupted = false;
             }
@@ -1506,6 +2173,97 @@ impl Controller {
     }
 
     // ------------------------------------------------------------------ battery
+
+    /// Reads which link Windows plays on; it also changes outside the app (cable, settings).
+    #[cfg(windows)]
+    fn check_sound_links(&self) {
+        let (mac, tx) = (self.mac.clone(), self.tx.clone());
+        self.rt.spawn_blocking(move || {
+            let name = bluez::windows::device_name(&mac);
+            let _ = tx.send(Msg::SoundLinks(crate::platform::win_audio::links(name.as_deref()), crate::platform::win_audio::default_id()));
+        });
+    }
+
+    /// The user chose the link for all sound of the computer, now and on every connection.
+    fn set_sound_output(&mut self, usb: Option<bool>) {
+        self.settings.set_string("device/soundOutput", usb.map_or("keep", |usb| if usb { "usb" } else { "bluetooth" }));
+        self.sound_route = SoundRoute { usb, settle: 1, ..Default::default() };
+        #[cfg(windows)]
+        self.check_sound_links();
+    }
+
+    /// Keeps the sound on the chosen link when the speaker connects or its links change, or on
+    /// the other link while the chosen one is missing.
+    #[cfg(windows)]
+    fn play_over(&mut self, usb: bool) {
+        use crate::platform::win_audio;
+        let name = if usb { Some(win_audio::USB_NAME.to_string()) } else { bluez::windows::device_name(&self.mac) };
+        if let Some(id) = name.and_then(|n| win_audio::output_id(&n)) {
+            self.play_on(&id);
+        }
+    }
+
+    #[cfg(windows)]
+    fn play_on(&mut self, id: &str) {
+        match crate::platform::win_audio::set_default(id) {
+            Ok(()) => self.check_sound_links(), // show it at once
+            Err(e) => self.add_log(tr!("log.audio_error", error = e.message())),
+        }
+    }
+
+    #[cfg(windows)]
+    fn on_sound_links(&mut self, l: crate::api::SoundLinks, default: Option<String>) {
+        let changed = (l.usb, l.bluetooth) != (self.sound_links.usb, self.sound_links.bluetooth);
+        let before = std::mem::replace(&mut self.sound_links, l);
+        let Some(usb) = self.sound_route.usb else {
+            let back = self.sound_route.keep.check(&before, &l, default, SoundRoute::SETTLE);
+            if let Some(id) = back.filter(|id| crate::platform::win_audio::is_connected(id)) {
+                self.play_on(&id);
+            }
+            return;
+        };
+        if changed {
+            self.sound_route.settle = SoundRoute::SETTLE;
+        }
+        let Some((over_usb, fallback)) = l.pick(usb) else {
+            self.sound_route.fallback = false;
+            self.sound_route.announce = false;
+            self.sound_route.missing = self.sound_route.missing.saturating_add(1);
+            // the cable was pulled: ask for the Bluetooth audio a few times, but not at once, as
+            // plugging it in also leaves a moment without links
+            if self.conn == Conn::Connected && (2..=6).contains(&self.sound_route.missing) {
+                let mac = self.mac.clone();
+                self.rt.spawn_blocking(move || {
+                    if let Err(e) = bluez::windows::connect_audio(&mac) {
+                        log::debug!("connect audio: {e}");
+                    }
+                });
+            }
+            return;
+        };
+        self.sound_route.missing = 0;
+        if fallback != self.sound_route.fallback {
+            self.sound_route.fallback = fallback;
+            self.sound_route.announce = fallback;
+        }
+        if self.sound_route.settle > 0 {
+            self.sound_route.settle -= 1;
+            if !(if over_usb { l.on_usb } else { l.on_bluetooth }) {
+                self.play_over(over_usb);
+            }
+        }
+        if self.sound_route.announce && self.conn == Conn::Connected {
+            self.sound_route.announce = false;
+            let (title, text) = if over_usb {
+                (tr!("sound.fallback.usb_title"), tr!("sound.fallback.usb"))
+            } else {
+                (tr!("sound.fallback.bluetooth_title"), tr!("sound.fallback.bluetooth"))
+            };
+            self.add_log(text);
+            let card = notify_card::render("MiniToo Studio", title, text, notify_card::IconSource::default(), &crate::i18n::time_hm(&Local::now()));
+            self.show_overlay(card, 6000);
+        }
+    }
 
     fn on_battery(&mut self, info: bluez::BatteryInfo) {
         self.bluez_found = info.found;
@@ -1614,14 +2372,7 @@ impl Controller {
         let anim = doc.anim.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let r = tokio::task::spawn_blocking(move || {
-                let count = anim.frames.len();
-                let keep = count.min(protocol::MAX_FRAMES);
-                let frames: Vec<Frame> = (0..keep).map(|i| media::render(&anim.frames[i * count / keep], key.crop, key.fit, key.pixel_art)).collect();
-                let speed = ((anim.average_delay() as u64 * count as u64) / keep.max(1) as u64).clamp(1, 0xffff) as u32;
-                (frames, speed)
-            })
-            .await;
+            let r = tokio::task::spawn_blocking(move || media::device_frames(&anim, key.crop, key.fit, key.pixel_art)).await;
             if let Ok((frames, speed)) = r {
                 let _ = tx.send(Msg::Rendered { req, key, frames, speed, send });
             }
@@ -1932,7 +2683,67 @@ impl Controller {
     // ------------------------------------------------------------------ commands
 
     fn command(&mut self, c: Command) {
+        if matches!(
+            c,
+            Command::ShowLive(_)
+                | Command::StopLive
+                | Command::StartRotation
+                | Command::RotationNext
+                | Command::SetClaudeMode(_)
+                | Command::StartStream
+                | Command::SendImage
+                | Command::GallerySend(_)
+                | Command::FolderSend(_)
+                | Command::Builtin(_)
+                | Command::Scoreboard { .. }
+        ) {
+            self.skip_rule();
+        }
         match c {
+            Command::SetNight(n) => {
+                self.night = n;
+                self.settings.set_bool("night/enabled", n.enabled);
+                self.settings.set_int("night/from", n.from as i64);
+                self.settings.set_int("night/to", n.to as i64);
+                self.settings.set_int("night/brightness", n.brightness as i64);
+                self.night_skip = false;
+                self.check_night();
+                if self.night_on {
+                    self.apply_brightness();
+                }
+            }
+            Command::SetAppRule(rule) => {
+                match self.app_rules.iter_mut().find(|r| r.program == rule.program) {
+                    Some(r) => *r = rule,
+                    None => self.app_rules.push(rule),
+                }
+                self.app_rules_changed();
+            }
+            Command::RemoveAppRule(program) => {
+                self.app_rules.retain(|r| r.program != program);
+                self.app_rules_changed();
+            }
+            Command::SetSystemRule(rule) => {
+                match self.system_rules.iter_mut().find(|r| r.program == rule.program) {
+                    Some(r) => *r = rule,
+                    None => self.system_rules.push(rule),
+                }
+                self.system_rules_changed();
+            }
+            Command::RemoveSystemRule(event) => {
+                self.system_rules.retain(|r| r.program != event);
+                self.system_rules_changed();
+            }
+            Command::SetHotkeysEnabled(on) => {
+                self.settings.set_bool("hotkeys/enabled", on);
+                self.start_hotkeys();
+            }
+            Command::SetHotkey(i, text) => {
+                if let Some((id, _)) = HOTKEYS.get(i) {
+                    self.settings.set_string(&format!("hotkeys/{id}"), text.trim());
+                    self.start_hotkeys();
+                }
+            }
             Command::SetPage(p) => {
                 self.page = p.min(5);
                 self.settings.set_int("ui/page", self.page as i64);
@@ -1941,6 +2752,7 @@ impl Controller {
                 self.theme = t;
                 self.settings.set_string("ui/theme", if t == Theme::Dark { "dark" } else { "beige" });
             }
+            Command::SetTrayIcon(i) => self.settings.set_string("ui/trayIcon", i.id()),
             Command::SetCrt(on) => {
                 self.crt = on;
                 self.settings.set_bool("ui/crt", on);
@@ -1961,26 +2773,30 @@ impl Controller {
             }
             Command::SetBrightness(v) => {
                 let v = v.min(100);
-                if v != self.brightness {
+                if v != self.brightness || self.rule_set.brightness.is_some() {
                     self.brightness = v;
+                    self.rule_set.brightness = None;
                     self.settings.set_int("device/brightness", v as i64);
                     if !self.away {
-                        self.send_brightness(v);
+                        self.skip_night();
+                        self.apply_brightness();
                     }
                 }
             }
             Command::SetVolume(v) => {
-                let v = v.min(15);
-                self.command_bytes(0x08, vec![v]);
-                self.command_bytes(0x09, vec![]);
-                self.set_info("volume", json!(v));
-                // and over AVRCP, or the next sync of the audio link sets the old volume back
-                let mac = self.mac.clone();
-                self.rt.spawn(async move {
-                    if let Err(e) = bluez::set_volume(mac, v).await {
-                        log::debug!("AVRCP volume: {e}");
-                    }
-                });
+                self.set_volume(v);
+                self.show_volume();
+            }
+            Command::WatchVolume(on) => {
+                if on {
+                    self.start_timer(TimerKind::Volume, 0);
+                } else {
+                    self.stop_timer(TimerKind::Volume);
+                }
+            }
+            Command::SetWindowsVolume(_v) => {
+                #[cfg(windows)]
+                self.set_windows_volume(_v.min(100) as f32 / 100.0);
             }
             Command::PlayPause => {
                 let playing = self.device_info.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1990,8 +2806,9 @@ impl Controller {
             Command::PrevTrack => self.command_bytes(0x12, vec![0]),
             Command::NextTrack => self.command_bytes(0x12, vec![1]),
             Command::ScreenOnOff(on) => {
-                self.send_json(json!({"Command": "Channel/OnOffScreen", "OnOff": if on { 1 } else { 0 }}));
-                self.set_info("screenOn", json!(on));
+                self.screen_user = on;
+                self.rule_set.screen = None;
+                self.send_screen(on);
             }
             Command::SyncTime => {
                 self.command_bytes(0x18, protocol::time_args(&Local::now().naive_local()));
@@ -2070,7 +2887,7 @@ impl Controller {
                     self.away_brightness = v;
                     self.settings.set_int("away/brightness", v as i64);
                     if self.away {
-                        self.send_brightness(v);
+                        self.apply_brightness();
                     }
                 }
             }
@@ -2099,6 +2916,15 @@ impl Controller {
             Command::SetZstdLevel(v) => self.settings.set_int("device/zstdLevel", v.clamp(1, 22) as i64),
             Command::SetCloseToTray(v) => self.settings.set_bool("ui/closeToTray", v),
             Command::SetStartHidden(v) => self.settings.set_bool("ui/startHidden", v),
+            Command::SetAutostart(v) => {
+                #[cfg(windows)]
+                match crate::platform::autostart::set(v) {
+                    Ok(()) => self.autostart = v,
+                    Err(e) => self.add_log(format!("{}: {e}", tr!("settings.autostart"))),
+                }
+                #[cfg(not(windows))]
+                let _ = v;
+            }
             Command::SetLanguage(code) => {
                 let code = if code.trim().is_empty() { "auto".to_string() } else { code.trim().to_string() };
                 self.settings.set_string("ui/language", &code);
@@ -2324,6 +3150,9 @@ impl Controller {
                 self.settings.set_string("claude/agentsView", v.id());
                 self.start_timer(TimerKind::ClaudeApply, 250);
             }
+            Command::SetSoundOutput(v) => {
+                self.set_sound_output(v);
+            }
             Command::SetSounds(v) => {
                 self.sounds = v;
                 self.settings.set_bool("claude/sounds", v);
@@ -2463,6 +3292,9 @@ impl Controller {
                 None => Response::error(404, "no frame"),
             };
         }
+        if m == "POST" && (p == "/show" || p.starts_with("/live/") || p.starts_with("/mode/")) {
+            self.skip_rule();
+        }
         match (m, p) {
             ("POST", "/hook") => {
                 let v = body_json();
@@ -2549,6 +3381,10 @@ impl Controller {
 
     // ------------------------------------------------------------------ snapshot
 
+    fn tray_icon(&self) -> TrayIcon {
+        TrayIcon::from_id(&self.settings.opt_string("ui/trayIcon").unwrap_or_default())
+    }
+
     fn tray_state_now(&self) -> tray::TrayState {
         let dev = match self.conn {
             Conn::Connected => tr!("app.tray.connected"),
@@ -2575,10 +3411,19 @@ impl Controller {
             screen = crate::color::Color::hex(0x808088);
         }
         tray::TrayState {
+            icon: self.tray_icon(),
             screen,
             tooltip: tr!("app.tray.tooltip", device = dev, mode = mode_name, state = state.id()),
             claude_mode: self.mode == DisplayMode::Claude,
             streaming: self.screen.streaming,
+            menu: tray::TrayMenu {
+                theme: self.theme,
+                connected: self.conn == Conn::Connected,
+                screen_on: self.screen_sent,
+                modes: self.modes.ids().into_iter().map(|id| (id, self.modes.get(id).map_or(id, |s| s.mode.title()))).collect(),
+                mode: self.device_live().filter(|_| self.mode == DisplayMode::Live),
+                sound: self.sound_links,
+            },
         }
     }
 
@@ -2586,7 +3431,7 @@ impl Controller {
         let info = &self.device_info;
         let conf = info.get("json:Sys/DevUpdateConf").cloned().unwrap_or(Value::Null);
         let dash = || "—".to_string();
-        let volume = info.get("volume").and_then(|v| v.as_i64()).map(|v| format!("{v} / 15")).unwrap_or_else(dash);
+        let volume = self.speaker_volume().map(|v| format!("{v} / {VOLUME_MAX}")).unwrap_or_else(dash);
         let brightness = info
             .get("json:Channel/SetBrightness")
             .and_then(|o| o.get("Brightness"))
@@ -2660,7 +3505,10 @@ impl Controller {
             })
             .collect();
         let next_title = self.modes.get(&self.rotation.next_id()).map(|s| s.mode.title().to_string()).unwrap_or_default();
+        let rule_title = self.rule_live.and_then(|id| self.modes.get(id)).map(|s| s.mode.title());
+        let rule_title = rule_title.or(self.rule_image.as_ref().and_then(|(id, _)| self.gallery.entry(id)).map(|e| e.name.as_str()));
         let mode_text = match self.mode {
+            _ if rule_title.is_some() => rule_title.unwrap_or_default(),
             DisplayMode::Live => self.active_live.and_then(|id| self.modes.get(id)).map(|s| s.mode.title()).unwrap_or(tr!("app.mode.live")),
             DisplayMode::Idle => tr!("app.on_screen.idle"),
             DisplayMode::Image => tr!("app.mode.image"),
@@ -2686,12 +3534,16 @@ impl Controller {
             debug: self.opts.debug,
             theme: self.theme,
             crt: self.crt,
+            tray_icon: self.tray_icon(),
             page: self.page,
             mode: self.mode,
             live_on_device: on_device,
             interrupted: self.interrupted,
             overlay: self.overlay_active,
             away: self.away,
+            night: self.night,
+            rules: crate::api::AppRules { system: self.system_rules.clone(), list: self.app_rules.clone(), programs: self.front.programs.clone() },
+            hotkeys: crate::api::HotkeysView { enabled: self.settings.bool("hotkeys/enabled", false), keys: self.hotkey_texts(), failed: self.hotkeys_failed.clone() },
             on_screen,
             last_transfer: self.last_transfer.clone(),
             mirror: self.mirror.clone(),
@@ -2700,9 +3552,11 @@ impl Controller {
                 busy: self.inflight > 0,
                 battery: self.battery,
                 audio_connected: self.audio_connected,
+                sound_links: crate::api::SoundLinks { fallback: self.sound_route.fallback, choice: self.sound_route.usb, ..self.sound_links },
                 screen_on: self.device_info.get("screenOn").and_then(|v| v.as_bool()).unwrap_or(true),
                 brightness: self.brightness,
-                volume: self.device_info.get("volume").and_then(|v| v.as_i64()).map(|v| v.clamp(0, 15) as u8),
+                volume: self.speaker_volume(),
+                windows_volume: self.windows_volume.filter(|_| self.sound_links.on_usb).map(|v| (v * 100.0).round() as u8),
                 playing: self.device_info.get("playing").and_then(|v| v.as_bool()),
                 reported: self.reported(),
                 heartbeat: self.device_info.get("heartbeat").and_then(|v| v.as_str()).map(String::from),
@@ -2722,6 +3576,7 @@ impl Controller {
                 zstd_level: self.zstd_level(),
                 close_to_tray: self.settings.bool("ui/closeToTray", true),
                 start_hidden: self.settings.bool("ui/startHidden", false),
+                autostart: self.autostart,
                 language: self.settings.string("ui/language", "auto"),
                 language_used: self.language_used.clone(),
                 time_format: self.settings.string("ui/timeFormat", "auto"),

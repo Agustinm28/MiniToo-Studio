@@ -9,6 +9,9 @@ pub const CHUNK_SIZE: usize = 256;
 pub const MAX_FRAME_LEN: usize = 4096;
 
 /// Commands that hang the device until it is power-cycled. Never send them.
+/// Switches the speaker off as its button does (firmware 343013, github.com/Ded1nk/divoom-minitoo-unlocked).
+pub const POWER_OFF: u8 = 0xFB;
+
 pub const FORBIDDEN_COMMANDS: [u8; 5] = [0x40, 0xA3, 0xA4, 0xAD, 0xAE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

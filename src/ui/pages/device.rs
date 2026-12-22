@@ -2,7 +2,7 @@
 //! the notification card, what the device reports and (with `--debug`) raw commands.
 
 use super::scroll_page;
-use crate::api::{Builtin, Command, Conn};
+use crate::api::{VOLUME_MAX, Builtin, Command, Conn};
 use crate::ui::Cx;
 use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::PixStyle;
@@ -13,7 +13,9 @@ use egui::{Rect, Sense, Ui, pos2, vec2};
 pub struct State {
     card_h: [f32; 2],
     volume: Debounce,
+    windows: Debounce,
     away: Debounce,
+    night: Debounce,
     blue: i64,
     red: i64,
     app: usize,
@@ -26,7 +28,9 @@ impl Default for State {
         State {
             card_h: [0.0; 2],
             volume: Debounce::default(),
+            windows: Debounce::default(),
             away: Debounce::default(),
+            night: Debounce::default(),
             blue: 0,
             red: 0,
             app: 0,
@@ -91,12 +95,15 @@ fn sound_card(ui: &mut Ui, cx: &mut Cx, st: &mut State, min_h: f32) -> f32 {
         w::plate(ui, tr!("device_page.sound.plate"));
         let known = d.volume.is_some();
         let shown = st.volume.value(d.volume.unwrap_or(0) as f32);
-        let label = if known { format!("{} / 15", shown.round() as i32) } else { "—".into() };
-        let lw = PixStyle::new(12).measure("15 / 15").x;
+        let label = if known { format!("{} / {VOLUME_MAX}", shown.round() as i32) } else { "—".into() };
+        let lw = PixStyle::new(12).measure("16 / 16").x;
+        if d.windows_volume.is_some() {
+            w::hint_small(ui, tr!("panel.volume"), 12.0);
+        }
         w::row(ui, 30.0, 10.0, |ui| {
             w::pixel_icon(ui, "volume", 2, p.text, None);
             let sw = ui.available_width() - lw - 10.0;
-            let (_, v) = w::slider(ui, shown, 0.0, 15.0, 1.0, sw, known, "");
+            let (_, v) = w::slider(ui, shown, 0.0, VOLUME_MAX as f32, 1.0, sw, known, "");
             if known && (v - shown).abs() > 0.01 {
                 st.volume.moved(v);
             }
@@ -104,6 +111,22 @@ fn sound_card(ui: &mut Ui, cx: &mut Cx, st: &mut State, min_h: f32) -> f32 {
         });
         if let Some(v) = st.volume.poll(ui, 200) {
             cx.send(Command::SetVolume(v.round() as u8));
+        }
+        if let Some(level) = d.windows_volume {
+            w::hint_small(ui, tr!("panel.windows_volume"), 12.0);
+            w::row(ui, 30.0, 10.0, |ui| {
+                w::pixel_icon(ui, "screen", 2, p.text, None);
+                let shown = st.windows.value(level as f32);
+                let sw = ui.available_width() - lw - 10.0;
+                let (_, v) = w::slider(ui, shown, 0.0, 100.0, 1.0, sw, true, "");
+                if (v - shown).abs() > 0.01 {
+                    st.windows.moved(v);
+                }
+                w::pixel_text(ui, &format!("{}%", v.round() as i32), PixStyle::new(12), p.text);
+            });
+            if let Some(v) = st.windows.poll(ui, 100) {
+                cx.send(Command::SetWindowsVolume(v.round() as u8));
+            }
         }
         let audio = d.audio_connected;
         let playing = d.playing.unwrap_or(false);
@@ -127,6 +150,29 @@ fn sound_card(ui: &mut Ui, cx: &mut Cx, st: &mut State, min_h: f32) -> f32 {
             tr!("device_page.sound.hint_no_audio")
         };
         w::hint_small(ui, t, 12.0);
+        // where all sound of the computer goes; the choice exists on Windows only
+        if cfg!(windows) {
+            let l = d.sound_links;
+            w::hint_small(ui, tr!("device_page.sound.output"), 12.0);
+            w::row(ui, 33.0, 8.0, |ui| {
+                for (title, choice) in [(tr!("device_page.sound.keep"), None), ("Bluetooth", Some(false)), ("USB", Some(true))] {
+                    if Key::new(title).checked(l.choice == choice).show(ui).clicked() {
+                        cx.send(Command::SetSoundOutput(choice));
+                    }
+                }
+            });
+            let now = if l.on_usb {
+                "USB"
+            } else if l.on_bluetooth {
+                "Bluetooth"
+            } else {
+                tr!("device_page.sound.elsewhere")
+            };
+            w::hint_small(ui, &tr!("device_page.sound.now", output = now), 12.0);
+            if l.fallback {
+                w::hint_small(ui, if l.usb { tr!("sound.fallback.usb") } else { tr!("sound.fallback.bluetooth") }, 12.0);
+            }
+        }
     })
     .1
 }
@@ -187,6 +233,46 @@ fn lock_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         let t = if cx.snap.away { tr!("device_page.lock.hint_locked") } else { tr!("device_page.lock.hint") };
         w::hint_small(ui, t, 12.0);
     });
+}
+
+fn night_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let p = pal();
+    let mut n = cx.snap.night;
+    w::group(ui, tr!("device_page.night.title"), |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        if w::switch(ui, n.enabled, tr!("device_page.night.enable"), true).clicked() {
+            n.enabled = !n.enabled;
+        }
+        let color = if n.enabled { p.text } else { p.text_disabled };
+        let fmt = |v: i64| format!("{}:{:02}", v / 60, v % 60);
+        w::row(ui, 33.0, 10.0, |ui| {
+            for (label, id, value) in [(tr!("device_page.night.from"), "night-from", &mut n.from), (tr!("device_page.night.to"), "night-to", &mut n.to)] {
+                w::text(ui, label, w::font(13.0), color);
+                if let Some(v) = w::Spin::new(id, *value as i64, 0, 1425).step(15).width(124.0).fmt(&fmt).enabled(n.enabled).show(ui) {
+                    *value = v as u16;
+                }
+            }
+        });
+        w::row(ui, 30.0, 10.0, |ui| {
+            w::text(ui, tr!("device_page.lock.brightness"), w::font(13.0), color);
+            let shown = st.night.value(n.brightness as f32);
+            let sw = (ui.available_width() - 150.0).min(320.0);
+            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 5.0, sw, n.enabled, "");
+            if (v - shown).abs() > 0.01 {
+                st.night.moved(v);
+            }
+            let v = v.round() as i32;
+            let label = if v == 0 { tr!("device_page.night.off").to_string() } else { format!("{v}%") };
+            w::pixel_text(ui, &label, PixStyle::new(12), color);
+        });
+        if let Some(v) = st.night.poll(ui, 250) {
+            n.brightness = v.round() as u8;
+        }
+        w::hint_small(ui, tr!("device_page.night.hint"), 12.0);
+    });
+    if n != cx.snap.night {
+        cx.send(Command::SetNight(n));
+    }
 }
 
 fn builtin_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
@@ -317,6 +403,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         w::page_header(ui, tr!("device_page.title"), sub, |_| {});
         cards(ui, cx, st);
         lock_group(ui, cx, st);
+        night_group(ui, cx, st);
         builtin_group(ui, cx, st);
         notice_group(ui, cx, st);
         info_group(ui, cx);

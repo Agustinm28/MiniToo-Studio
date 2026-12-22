@@ -212,7 +212,7 @@ fn build() -> Snapshot {
     };
     let modes = vec![
         mode("clock", tr!("clock.title"), tr!("clock.subtitle"), "clock", tr!("clock.status.no_city"), clock_frame(true), clock_view(1, None, vec![]), true),
-        mode("sysmon", tr!("sysmon.title"), tr!("sysmon.subtitle"), "sysmon", &tr!("sysmon.status", cpu = 12, ram = "3.9"), sysmon_frame(0.12), ModeView::None, true),
+        mode("sysmon", tr!("sysmon.title"), tr!("sysmon.subtitle"), "sysmon", &tr!("sysmon.status", cpu = 12, ram = "3.9"), sysmon_frame(0.12), ModeView::Sysmon(vec!["vram".into()]), true),
         mode(
             "nowplaying",
             tr!("nowplaying.title"),
@@ -302,11 +302,13 @@ fn build() -> Snapshot {
         last_transfer: loc("Часы и погода: 4.2 КБ, 310 мс", "Clock and weather: 4.2 KB, 310 ms").into(),
         mirror: Anim { frames: Arc::new(vec![clock_frame(true), clock_frame(false)]), speed: 1000, revision: 1 },
         device: DeviceView {
+            sound_links: SoundLinks { bluetooth: true, on_bluetooth: true, fallback: true, ..Default::default() },
             conn: Conn::Connected,
             battery: Some(90),
             screen_on: true,
             brightness: 80,
             volume: Some(7),
+            windows_volume: std::env::var("MINITOO_ONE_VOLUME").is_err().then_some(60),
             playing: Some(false),
             reported: vec![
                 (loc("Громкость", "Volume").into(), "7 / 15".into()),
@@ -332,6 +334,7 @@ fn build() -> Snapshot {
             zstd_level: 19,
             close_to_tray: false,
             start_hidden: false,
+            autostart: true,
             language: "auto".into(),
             language_used: minitoo::i18n::current().code.clone(),
             time_format: "auto".into(),
@@ -386,6 +389,9 @@ fn build() -> Snapshot {
             loc("20:48:05  заряд колонки: 90%", "20:48:05  speaker battery: 90%").into(),
         ]),
         http_listening: true,
+        night: Night { enabled: true, from: 23 * 60, to: 7 * 60, brightness: 0 },
+        rules: AppRules { system: ["start=clock;volume:6;brightness:60;screen:on", "lock=none;screen:off", "shutdown=none;power:off"].iter().filter_map(|r| AppRule::parse(r)).collect(), list: ["spotify=nowplaying;minimize;playing;volume:8;brightness:40;screen:on", "cs2=image:1a2b3c03;close;priority", "chrome=none;screen:off"].iter().filter_map(|r| AppRule::parse(r)).collect(), programs: vec!["chrome".into()] },
+        hotkeys: HotkeysView { enabled: true, keys: HOTKEYS.iter().map(|h| h.1.to_string()).collect(), failed: vec![false, false, true, false] },
         ..Default::default()
     }
 }
@@ -452,6 +458,7 @@ fn apply(s: &mut Snapshot, cmd: Command, timers: &mut Vec<(Instant, Command)>) {
         Command::SetPage(p) => s.page = p,
         Command::SetTheme(t) => s.theme = t,
         Command::SetCrt(on) => s.crt = on,
+        Command::SetTrayIcon(i) => s.tray_icon = i,
         Command::Quit => s.quit = true,
         Command::Connect(on) => {
             if on {
@@ -479,6 +486,7 @@ fn apply(s: &mut Snapshot, cmd: Command, timers: &mut Vec<(Instant, Command)>) {
         Command::SetZstdLevel(v) => s.settings.zstd_level = v,
         Command::SetCloseToTray(b) => s.settings.close_to_tray = b,
         Command::SetStartHidden(b) => s.settings.start_hidden = b,
+        Command::SetAutostart(b) => s.settings.autostart = b,
         Command::SetLanguage(code) => {
             s.settings.language_used = minitoo::i18n::set_language(&code);
             s.settings.language = code;
@@ -626,6 +634,12 @@ fn apply(s: &mut Snapshot, cmd: Command, timers: &mut Vec<(Instant, Command)>) {
                     (ModeView::Pomodoro(p), ModeCommand::PomodoroLong(v)) => p.long_min = v,
                     (ModeView::NowPlaying(n), ModeCommand::PlayPause) => n.playing = !n.playing,
                     (ModeView::Visualizer(v), ModeCommand::VisualizerStyle(st)) => v.style = st,
+                    (ModeView::Sysmon(hidden), ModeCommand::SysmonShow(part, on)) => {
+                        hidden.retain(|h| *h != part);
+                        if !on {
+                            hidden.push(part);
+                        }
+                    }
                     (ModeView::ClaudeStats(v), ModeCommand::ClaudeStatsStyle(st)) => {
                         v.style = st;
                         m.frame = Some(stats_frame(st));

@@ -57,6 +57,22 @@ pub fn render(app: &str, summary: &str, body: &str, icon: IconSource, time: &str
     c.to_frame()
 }
 
+/// The volume of the speaker: the number over a bar with one part per step.
+pub fn volume(value: u8, max: u8) -> Frame {
+    let accent = Color::hex(0xf06a3a);
+    let mut c = Canvas::device();
+    c.fill(Color::hex(0x10121a));
+    c.fill_round_rect(5.0, 6.0, 150.0, 116.0, 10.0, Color::hex(0x202432));
+    c.icon("volume", 22, 32, 3, Color::WHITE, None);
+    c.text(r(66.0, 24.0, 76.0, 52.0), Align::CENTER, &value.to_string(), FontSpec::bold(44.0), Color::WHITE);
+    let step = 128.0 / max.max(1) as f32;
+    for i in 0..max {
+        let color = if i < value { accent } else { Color::hex(0x3a4056) };
+        c.fill_rect(16.0 + i as f32 * step, 90.0, step - 2.0, 14.0, color);
+    }
+    c.to_frame()
+}
+
 /// The icon of the sender, rendered at 56 px and drawn into 28×28. Search order:
 /// 1. `app_icon` (theme name or file);
 /// 2. `Icon=` of the desktop file named by `desktop-entry`, then that id as a theme name;
@@ -154,6 +170,14 @@ mod tests {
         let f = render("Telegram", "Анна", "Созвон переносим на 20:30, ок?", IconSource::default(), "12:00");
         assert_eq!(f.pixel(0, 0), [0x10, 0x12, 0x1a]);
         assert_eq!(f.pixel(80, 120), [0x20, 0x24, 0x32]);
+    }
+
+    #[test]
+    fn volume_bar_fills_to_the_value() {
+        let on = |v, i: usize| volume(v, 16).pixel(18 + i * 8, 96) == [0xf0, 0x6a, 0x3a];
+        for v in [0u8, 7, 16] {
+            assert_eq!((0..16).filter(|&i| on(v, i)).count(), v as usize);
+        }
     }
 
     #[test]

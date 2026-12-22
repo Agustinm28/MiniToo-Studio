@@ -2,7 +2,7 @@
 //! card and its settings (§8.x), desktop notifications.
 
 use super::area;
-use crate::api::{Command, DisplayMode, ModeInfo};
+use crate::api::{SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
 use crate::live::{City, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, VisualizerView};
 use crate::ui::Cx;
 use crate::ui::pixel::{self, PixStyle};
@@ -24,8 +24,12 @@ pub struct State {
 }
 
 const NOTIFY: &str = "notify";
+const RULES: &str = "rules";
+const SYSTEM: &str = "system";
+/// room for the scroll bar beside the rows
+const SCROLL_LANE: f32 = 12.0;
 
-fn icon_of(id: &str) -> &'static str {
+pub fn icon_of(id: &str) -> &'static str {
     match id {
         "clock" => "clock",
         "sysmon" => "sysmon",
@@ -34,6 +38,8 @@ fn icon_of(id: &str) -> &'static str {
         "claudestats" => "sparkle",
         "github" => "branch",
         "visualizer" => "wave",
+        RULES => "screen",
+        SYSTEM => "power",
         _ => "bell",
     }
 }
@@ -138,7 +144,7 @@ fn mode_row(ui: &mut Ui, cx: &mut Cx, d: &RowData, current: bool) -> (bool, bool
             w::tip(ui.interact(lr.expand(2.0), id.with("led"), Sense::hover()), tr!("modes.row.live_tip"));
         }
     } else {
-        pixel::paint_icon_centered(&painter, thumb.center(), "bell", 3, p.text, None);
+        pixel::paint_icon_centered(&painter, thumb.center(), icon_of(d.id), 3, p.text, None);
     }
     let rotatable = d.mode.is_some();
     let check_rect = Rect::from_min_size(pos2(rect.right() - 4.0 - 28.0, rect.center().y - 14.0), vec2(28.0, 28.0));
@@ -175,14 +181,55 @@ fn mode_row(ui: &mut Ui, cx: &mut Cx, d: &RowData, current: bool) -> (bool, bool
     (resp.clicked() && !toggled, toggled)
 }
 
-fn mode_list(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str, rect: Rect) {
+/// What appears over any mode: compact rows above everything else.
+fn overlays_box(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     let p = pal();
+    let snap = cx.snap;
+    let n = &snap.notify;
+    let notify = if n.enabled { tr!("modes.notify.status_on", sec = n.duration) } else { tr!("modes.notify.status_off").into() };
+    let mut rows = vec![(NOTIFY, tr!("modes.notify.title"), notify)];
+    if cfg!(windows) {
+        for (id, title, n) in [(RULES, tr!("modes.rules.title"), snap.rules.list.len()), (SYSTEM, tr!("modes.system.title"), snap.rules.system.len())] {
+            rows.push((id, title, if n == 0 { tr!("modes.rules.none").into() } else { trn!("modes.rules.count", n) }));
+        }
+    }
+    w::panel_ex(ui, [6.0, 6.0, 6.0, 9.0], None, 0.0, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (id, title, status) in rows {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let painter = ui.painter().clone();
+            let current = selected == id;
+            if current {
+                painter.rect_filled(rect, 8, p.selection);
+                painter.rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 7.0), vec2(3.0, rect.height() - 14.0)), 1, p.accent);
+            } else if resp.hovered() {
+                painter.rect_filled(rect, 8, p.hover);
+            }
+            let style = PixStyle::new(12);
+            let color = if current { p.accent_text } else { p.text };
+            pixel::paint_icon(&painter, pos2(rect.left() + 12.0, rect.center().y - 6.0), icon_of(id), 1, color, None);
+            pixel::paint_text(&painter, pos2(rect.left() + 32.0, rect.center().y - style.height(title) / 2.0), title, &style, color);
+            let g = w::galley_elided(ui, &status, w::font(11.0), p.text_dim, 110.0);
+            painter.galley(pos2(rect.right() - 10.0 - g.size().x, rect.center().y - g.size().y / 2.0), g, p.text_dim);
+            if resp.clicked() {
+                st.selected = Some(id.to_string());
+            }
+        }
+    });
+}
+
+fn mode_list(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str, rect: Rect) {
     w::paint_panel(ui.painter(), rect);
     let inner = Rect::from_min_max(rect.min + vec2(6.0, 6.0), rect.max - vec2(6.0, 9.0));
     let snap = cx.snap;
     area(ui, inner, |ui| {
         egui::ScrollArea::vertical().id_salt("mode-list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
+            // the scroll bar has its own lane, as on the other pages
+            if ui.available_height() < snap.modes.len() as f32 * 68.0 {
+                ui.set_max_width(ui.available_width() - SCROLL_LANE);
+            }
             for m in &snap.modes {
                 let live = snap.mode == DisplayMode::Live && snap.live_on_device == Some(m.id);
                 let d = RowData { id: m.id, title: m.title, status: m.status.clone(), mode: Some(m), live };
@@ -193,17 +240,6 @@ fn mode_list(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str, rect: Rec
                 if toggled {
                     cx.send(Command::SetRotationMember(m.id.to_string(), !m.in_rotation));
                 }
-            }
-            w::separator(ui, 8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                w::pixel_text(ui, tr!("modes.list.overlays"), PixStyle::new(9).spacing(1), p.text_dim);
-            });
-            let n = &snap.notify;
-            let status = if n.enabled { tr!("modes.notify.status_on", sec = n.duration) } else { tr!("modes.notify.status_off").into() };
-            let d = RowData { id: NOTIFY, title: tr!("modes.notify.title"), status, mode: None, live: false };
-            if mode_row(ui, cx, &d, selected == NOTIFY).0 {
-                st.selected = Some(NOTIFY.to_string());
             }
         });
     });
@@ -648,11 +684,191 @@ fn notify_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     w::hint_small(ui, tr!("modes.notify.hint"), 11.0);
 }
 
+/// Volume, brightness and screen of a rule: three lists side by side, "same" first. With
+/// `power` the last one can also switch the speaker off.
+fn rule_values(ui: &mut Ui, rule: &AppRule, new: &mut AppRule, power: bool) {
+    let p = pal();
+    let same = tr!("modes.rules.same").to_string();
+    let volumes: Vec<String> = std::iter::once(same.clone()).chain((0..=VOLUME_MAX).map(|v| v.to_string())).collect();
+    let levels: Vec<String> = std::iter::once(same.clone()).chain((1..=20).map(|v| format!("{}%", v * 5))).collect();
+    let mut screens = vec![same, tr!("modes.rules.screen_on").to_string(), tr!("modes.rules.screen_off").to_string()];
+    if power {
+        screens.push(tr!("modes.system.power_off").to_string());
+    }
+    let width = ((ui.available_width() - 20.0) / 3.0).clamp(90.0, 140.0);
+    let set = rule.set;
+    let lists = [
+        ("volume", tr!("modes.rules.volume"), volumes, set.volume.map_or(0, |v| v as usize + 1)),
+        ("brightness", tr!("modes.rules.brightness"), levels, set.brightness.map_or(0, |v| (v as usize / 5).clamp(1, 20))),
+        ("screen", tr!("modes.rules.screen"), screens, if power && set.power_off { 3 } else { set.screen.map_or(0, |on| if on { 1 } else { 2 }) }),
+    ];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for (id, title, items, current) in lists {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                w::text(ui, title, w::font(11.0), p.text_dim);
+                let items: Vec<&str> = items.iter().map(String::as_str).collect();
+                let Some(i) = w::combo(ui, &format!("rule-{id}-{}", rule.program), &items, current, if !power { width } else if id == "screen" { width + 44.0 } else { width - 22.0 }) else { return };
+                match id {
+                    "volume" => new.set.volume = i.checked_sub(1).map(|v| v as u8),
+                    "brightness" => new.set.brightness = (i > 0).then_some(i as u8 * 5),
+                    _ => {
+                        new.set.screen = matches!(i, 1 | 2).then_some(i == 1);
+                        new.set.power_off = i == 3;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// What a rule shows: a mode or a picture of the gallery.
+fn rule_view(ui: &mut Ui, cx: &mut Cx, rule: &AppRule, new: &mut AppRule) {
+    let modes = &cx.snap.modes;
+    let gallery = &cx.snap.image.gallery;
+    let mut titles: Vec<&str> = std::iter::once(tr!("modes.rules.keep_view")).chain(modes.iter().map(|m| m.title).chain(gallery.iter().map(|g| g.name.as_str()))).collect();
+    let gone = titles.len();
+    titles.push(tr!("modes.rules.image_gone"));
+    let cur = match rule.image() {
+        Some(id) => gallery.iter().position(|g| g.id == id).map_or(gone, |i| 1 + modes.len() + i),
+        None => modes.iter().position(|m| m.id == rule.mode).map_or(0, |i| i + 1),
+    };
+    // the last entry only tells that the image was removed
+    let titles = if cur == gone { &titles[..] } else { &titles[..gone] };
+    let width = (ui.available_width() - 60.0).clamp(120.0, 240.0);
+    let picked = w::combo_ex(ui, &format!("rule-{}", rule.program), titles, cur, width, |ui, i, rect| {
+        let Some(i) = i.checked_sub(1) else { return false };
+        let frame = match modes.get(i) {
+            Some(m) => m.frame.as_ref().map(|f| (m.id, f)),
+            None => gallery.get(i - modes.len()).and_then(|g| g.thumb.as_ref().map(|f| (g.id.as_str(), f))),
+        };
+        let Some((id, f)) = frame else { return false };
+        let tex = cx.tex.frame(ui.ctx(), &format!("rule-pick/{id}"), f, rect);
+        w::paint_texture(ui.painter(), rect, tex, WHITE);
+        true
+    });
+    if let Some(i) = picked.filter(|i| *i != gone) {
+        new.mode = match i.checked_sub(1) {
+            None => AppRule::KEEP_VIEW.to_string(),
+            Some(i) => modes.get(i).map_or_else(|| format!("image:{}", gallery[i - modes.len()].id), |m| m.id.to_string()),
+        };
+    }
+}
+
+fn rules_settings(ui: &mut Ui, cx: &mut Cx) {
+    let p = pal();
+    let rules = &cx.snap.rules;
+    let untils: Vec<&str> = Until::ALL.iter().map(|(_, id)| crate::i18n::tr(&format!("modes.rules.until.{id}"))).collect();
+    let lw = 96.0;
+    for rule in &rules.list {
+        let mut new = rule.clone();
+        w::row(ui, 33.0, 10.0, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(lw, 33.0), Sense::hover());
+            let g = w::galley_elided(ui, &rule.program, w::bold(13.0), p.text, r.width());
+            ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.text);
+            rule_view(ui, cx, rule, &mut new);
+            if Key::new("").icon("close").tip(tr!("modes.rules.remove")).show(ui).clicked() {
+                cx.send(Command::RemoveAppRule(rule.program.clone()));
+            }
+        });
+        w::row(ui, 33.0, 10.0, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(lw, 33.0), Sense::hover());
+            let g = w::galley_elided(ui, tr!("modes.rules.until"), w::font(13.0), p.text_dim, r.width());
+            ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.text_dim);
+            let cur = Until::ALL.iter().position(|(u, _)| *u == rule.until).unwrap_or(0);
+            let width = (ui.available_width() - 60.0).clamp(120.0, 240.0);
+            if let Some(i) = w::combo(ui, &format!("rule-until-{}", rule.program), &untils, cur, width) {
+                new.until = Until::ALL[i].0;
+                new.while_playing &= new.until.can_wait();
+            }
+        });
+        rule_values(ui, rule, &mut new, false);
+        let can_wait = rule.until.can_wait();
+        let playing = w::checkbox(ui, rule.while_playing && can_wait, tr!("modes.rules.playing"), can_wait);
+        if w::tip(playing, tr!("modes.rules.playing_tip")).clicked() && can_wait {
+            new.while_playing = !new.while_playing;
+        }
+        let priority = w::checkbox(ui, rule.priority, tr!("modes.rules.priority"), true);
+        if w::tip(priority, tr!("modes.rules.priority_tip")).clicked() {
+            new.priority = !new.priority;
+        }
+        if new != *rule {
+            cx.send(Command::SetAppRule(new));
+        }
+        w::separator(ui, 4.0);
+    }
+    let free: Vec<&str> = rules.programs.iter().filter(|p| !rules.list.iter().any(|r| r.program == **p)).map(|p| p.as_str()).collect();
+    let mut items = vec![tr!("modes.rules.add")];
+    items.extend(&free);
+    if let Some(i) = w::combo(ui, "rule-add", &items, 0, 280.0)
+        && i > 0
+    {
+        cx.send(Command::SetAppRule(AppRule { program: free[i - 1].to_string(), mode: "sysmon".into(), ..Default::default() }));
+    }
+    w::hint_small(ui, tr!("modes.rules.hint"), 11.0);
+}
+
+fn system_settings(ui: &mut Ui, cx: &mut Cx) {
+    let p = pal();
+    let rules = &cx.snap.rules.system;
+    let title = |event: &str| crate::i18n::tr(&format!("modes.system.on.{event}"));
+    for event in SYSTEM_EVENTS {
+        let Some(rule) = rules.iter().find(|r| r.program == event) else { continue };
+        let mut new = rule.clone();
+        w::row(ui, 33.0, 10.0, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 60.0).clamp(120.0, 346.0), 33.0), Sense::hover());
+            let g = w::galley_elided(ui, title(event), w::bold(13.0), p.text, r.width());
+            ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.text);
+            if Key::new("").icon("close").tip(tr!("modes.rules.remove")).show(ui).clicked() {
+                cx.send(Command::RemoveSystemRule(event.to_string()));
+            }
+        });
+        if event == "start" {
+            w::row(ui, 33.0, 10.0, |ui| rule_view(ui, cx, rule, &mut new));
+        }
+        rule_values(ui, rule, &mut new, is_leaving(event));
+        if new.set.power_off {
+            w::hint_small(ui, tr!("modes.system.power_hint"), 11.0);
+        }
+        if new != *rule {
+            cx.send(Command::SetSystemRule(new));
+        }
+        w::separator(ui, 4.0);
+    }
+    let free: Vec<&str> = SYSTEM_EVENTS.into_iter().filter(|e| !rules.iter().any(|r| r.program == *e)).collect();
+    if !free.is_empty() {
+        let items: Vec<&str> = std::iter::once(tr!("modes.system.add")).chain(free.iter().map(|e| title(e))).collect();
+        if let Some(i) = w::combo(ui, "system-add", &items, 0, 280.0)
+            && i > 0
+        {
+            let mut rule = AppRule { program: free[i - 1].to_string(), mode: AppRule::KEEP_VIEW.into(), ..Default::default() };
+            rule.set.screen = Some(matches!(free[i - 1], "start" | "wake"));
+            cx.send(Command::SetSystemRule(rule));
+        }
+    }
+    w::hint_small(ui, tr!("modes.system.hint"), 11.0);
+}
+
 fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     if selected == NOTIFY {
         w::group(ui, tr!("modes.notify.group"), |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             notify_settings(ui, cx, st);
+        });
+        return;
+    }
+    if selected == SYSTEM {
+        w::group(ui, tr!("modes.system.title"), |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            system_settings(ui, cx);
+        });
+        return;
+    }
+    if selected == RULES {
+        w::group(ui, tr!("modes.rules.title"), |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            rules_settings(ui, cx);
         });
         return;
     }
@@ -668,7 +884,19 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
             (ModeView::Github(v), _) => github_settings(ui, cx, st, v),
             (ModeView::Visualizer(v), _) => visualizer_settings(ui, cx, v),
             (ModeView::ClaudeStats(v), _) => claudestats_settings(ui, cx, v, &status),
-            (_, "sysmon") => {
+            (ModeView::Sysmon(hidden), _) => {
+                w::text(ui, tr!("modes.sysmon.show"), w::font(13.0), pal().text);
+                for part in crate::live::sysmon::PARTS {
+                    let on = !hidden.iter().any(|h| h == part);
+                    let label = match part {
+                        "temps" => tr!("modes.sysmon.temps").to_string(),
+                        "graph" => tr!("modes.sysmon.graph").to_string(),
+                        p => p.to_uppercase(),
+                    };
+                    if w::checkbox(ui, on, &label, true).clicked() {
+                        send_mode(cx, "sysmon", ModeCommand::SysmonShow(part.to_string(), !on));
+                    }
+                }
                 w::hint(ui, tr!("modes.sysmon.hint"));
             }
             _ => {}
@@ -699,6 +927,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     let left_w = if ui.max_rect().width() < 700.0 { 266.0 } else { 310.0 };
     let left = Rect::from_min_max(body.min, pos2(body.left() + left_w, body.bottom()));
     let rot_h = area(ui, left, |ui| {
+        ui.spacing_mut().item_spacing.y = 12.0;
+        overlays_box(ui, cx, st, &selected);
         rotation_box(ui, cx);
         ui.min_rect().height()
     });
@@ -706,8 +936,11 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     mode_list(ui, cx, st, &selected, list);
 
     let right = Rect::from_min_max(pos2(left.right() + 16.0, body.top()), body.max);
-    let mut child = ui.new_child(UiBuilder::new().max_rect(right).layout(Layout::top_down(Align::Min)));
+    // the scroll bar runs in the page margin, not over the cards
+    let lane = Rect::from_min_max(right.min, right.max + vec2(20.0, 0.0));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(lane).layout(Layout::top_down(Align::Min)));
     egui::ScrollArea::vertical().id_salt("mode-detail").auto_shrink([false, false]).show(&mut child, |ui| {
+        ui.set_max_width(right.width());
         ui.spacing_mut().item_spacing.y = 14.0;
         if selected != NOTIFY
             && let Some(m) = snap.modes.iter().find(|m| m.id == selected)

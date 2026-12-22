@@ -15,6 +15,8 @@ pub struct State {
     date_pattern: Option<String>,
     /// «Свой формат» was picked while a preset was in use
     custom_date: bool,
+    /// the shortcut being typed
+    hotkey: Option<(usize, String)>,
 }
 
 fn label_cell(ui: &mut Ui, text: &str, width: f32, height: f32) {
@@ -193,6 +195,65 @@ fn language_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, lw: f32) {
     });
 }
 
+fn tray_icon_row(ui: &mut Ui, cx: &mut Cx) {
+    use crate::api::TrayIcon;
+    use std::sync::{Arc, LazyLock};
+    const ICONS: [TrayIcon; 2] = [TrayIcon::Retro, TrayIcon::Classic];
+    static DRAWN: LazyLock<[Arc<image::RgbaImage>; 2]> =
+        LazyLock::new(|| ICONS.map(|i| Arc::new(crate::platform::tray::icon_rgba(i, crate::color::Color::hex(0xd97757), 64))));
+    let cur = ICONS.iter().position(|i| *i == cx.snap.tray_icon).unwrap_or(0);
+    let label = tr!("settings.tray_icon");
+    let lw = w::text_width(ui, label, w::font(13.0)) + 4.0;
+    grid_row(ui, label, lw, |ui| {
+        w::row(ui, 33.0, 12.0, |ui| {
+            for (i, img) in DRAWN.iter().enumerate() {
+                let tex = cx.tex.image(ui.ctx(), &format!("tray-icon-{i}"), img, false);
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                w::paint_texture(ui.painter(), rect, tex, egui::Color32::WHITE);
+                if r.clicked() && i != cur {
+                    cx.send(Command::SetTrayIcon(ICONS[i]));
+                }
+            }
+            if let Some(i) = w::tabs(ui, &[(tr!("settings.tray_icon.retro"), None), (tr!("settings.tray_icon.classic"), None)], cur) {
+                cx.send(Command::SetTrayIcon(ICONS[i]));
+            }
+        });
+    });
+}
+
+#[cfg(windows)]
+fn hotkeys_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let h = &cx.snap.hotkeys;
+    let labels = [tr!("settings.hotkeys.next_mode"), tr!("settings.hotkeys.brighter"), tr!("settings.hotkeys.dimmer"), tr!("settings.hotkeys.sound_output")];
+    let lw = labels.iter().map(|l| w::text_width(ui, l, w::font(13.0))).fold(0.0, f32::max);
+    w::group(ui, tr!("settings.group.hotkeys"), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        if w::switch(ui, h.enabled, tr!("settings.hotkeys.enable"), true).clicked() {
+            cx.send(Command::SetHotkeysEnabled(!h.enabled));
+        }
+        for (i, (label, key)) in labels.iter().zip(&h.keys).enumerate() {
+            grid_row(ui, label, lw, |ui| {
+                w::row(ui, 33.0, 12.0, |ui| {
+                    let mut buf = st.hotkey.as_ref().filter(|(n, _)| *n == i).map_or_else(|| key.clone(), |(_, t)| t.clone());
+                    let r = w::text_field(ui, &mut buf, Field { width: 210.0, mono: true, enabled: h.enabled, ..Default::default() });
+                    if r.lost_focus() {
+                        st.hotkey = None;
+                        if buf.trim() != key {
+                            cx.send(Command::SetHotkey(i, buf));
+                        }
+                    } else if r.has_focus() {
+                        st.hotkey = Some((i, buf));
+                    }
+                    if h.failed.get(i) == Some(&true) {
+                        w::para(ui, tr!("settings.hotkeys.failed"), w::font(13.0), pal().danger);
+                    }
+                });
+            });
+        }
+        w::hint_small(ui, tr!("settings.hotkeys.hint"), 11.0);
+    });
+}
+
 pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     let p = pal();
     scroll_page(ui, "settings-page", Some(860.0), |ui| {
@@ -212,6 +273,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             if w::switch(ui, cx.snap.crt, tr!("settings.crt"), true).clicked() {
                 cx.send(Command::SetCrt(!cx.snap.crt));
             }
+            tray_icon_row(ui, cx);
         });
 
         let labels = [tr!("settings.language"), tr!("settings.time"), tr!("settings.date"), tr!("settings.mac"), tr!("settings.channel"), tr!("settings.keepalive")];
@@ -290,6 +352,9 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             });
         });
 
+        #[cfg(windows)]
+        hotkeys_group(ui, cx, st);
+
         w::group(ui, tr!("settings.group.app"), |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             if w::checkbox(ui, s.close_to_tray, tr!("settings.close_to_tray"), true).clicked() {
@@ -297,6 +362,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             }
             if w::checkbox(ui, s.start_hidden, tr!("settings.start_hidden"), true).clicked() {
                 cx.send(Command::SetStartHidden(!s.start_hidden));
+            }
+            #[cfg(windows)]
+            if w::checkbox(ui, s.autostart, tr!("settings.autostart"), true).clicked() {
+                cx.send(Command::SetAutostart(!s.autostart));
             }
             cli_hint(ui);
         });

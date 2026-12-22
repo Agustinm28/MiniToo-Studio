@@ -7,7 +7,7 @@ use super::textures;
 use super::theme::{WHITE, hex, pal};
 use super::widgets::{self as w, Key};
 use super::Cx;
-use crate::api::{Command, Conn};
+use crate::api::{VOLUME_MAX, Command, Conn};
 use egui::{Align, Color32, Layout, Rect, Response, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,7 @@ impl Debounce {
 pub struct State {
     pub brightness: Debounce,
     pub volume: Debounce,
+    windows: Debounce,
     log_open: bool,
 }
 
@@ -139,7 +140,7 @@ fn mock(ui: &mut Ui, cx: &mut Cx, origin: egui::Pos2) {
     let playing = d.playing.unwrap_or(false);
     let keys: [(&str, &str, Command); 5] = [
         ("volume-down", tr!("panel.volume_down"), Command::SetVolume(vol.saturating_sub(1))),
-        ("volume-up", tr!("panel.volume_up"), Command::SetVolume((vol + 1).min(15))),
+        ("volume-up", tr!("panel.volume_up"), Command::SetVolume((vol + 1).min(VOLUME_MAX))),
         ("prev", tr!("panel.prev_track"), Command::PrevTrack),
         (if playing { "pause" } else { "play" }, tr!("panel.play_pause"), Command::PlayPause),
         ("next", tr!("panel.next_track"), Command::NextTrack),
@@ -240,15 +241,29 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         w::pixel_icon(ui, "volume", 1, p.text_dim, None);
         let known = d.volume.is_some();
         let shown = st.volume.value(d.volume.unwrap_or(0) as f32);
-        let (_, v) = w::slider(ui, shown, 0.0, 15.0, 1.0, slider_w, known, tr!("panel.volume"));
+        let (_, v) = w::slider(ui, shown, 0.0, VOLUME_MAX as f32, 1.0, slider_w, known, tr!("panel.volume"));
         if known && (v - shown).abs() > 0.01 {
             st.volume.moved(v);
         }
-        let label = if known { format!("{}/15", v.round() as i32) } else { "—".into() };
+        let label = if known { format!("{}/{VOLUME_MAX}", v.round() as i32) } else { "—".into() };
         w::pixel_text(ui, &label, PixStyle::new(11), p.text);
     });
     if let Some(v) = st.volume.poll(ui, 200) {
         cx.send(Command::SetVolume(v.round() as u8));
+    }
+    if let Some(level) = d.windows_volume {
+        w::row(ui, 30.0, 8.0, |ui| {
+            w::pixel_icon(ui, "screen", 1, p.text_dim, None);
+            let shown = st.windows.value(level as f32);
+            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 1.0, slider_w, true, tr!("panel.windows_volume"));
+            if (v - shown).abs() > 0.01 {
+                st.windows.moved(v);
+            }
+            w::pixel_text(ui, &format!("{}%", v.round() as i32), PixStyle::new(11), p.text);
+        });
+        if let Some(v) = st.windows.poll(ui, 100) {
+            cx.send(Command::SetWindowsVolume(v.round() as u8));
+        }
     }
     ui.spacing_mut().item_spacing.y = 12.0;
 

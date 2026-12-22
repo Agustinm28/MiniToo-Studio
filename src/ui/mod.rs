@@ -5,7 +5,7 @@ pub mod crop_box;
 mod crt;
 mod device_panel;
 mod nav;
-mod pages;
+pub(crate) mod pages;
 pub mod pixel;
 mod script;
 pub mod textures;
@@ -111,7 +111,7 @@ pub fn run(core: CoreHandle, opts: &UiOptions) -> UiExit {
         .with_app_id("minitoo-studio")
         .with_decorations(false)
         .with_icon({
-            let img = crate::platform::tray::icon_rgba(crate::color::Color::hex(0xd97757), 64);
+            let img = crate::platform::tray::icon_rgba(core.snapshot().tray_icon, crate::color::Color::hex(0xd97757), 64);
             egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
         })
         .with_inner_size(size)
@@ -151,6 +151,8 @@ struct StudioApp {
     debug: bool,
     page: usize,
     seen_page: usize,
+    /// the window was visible in the last pass
+    watching: bool,
     theme: Theme,
     seen_theme: Theme,
     styled: Option<Theme>,
@@ -173,6 +175,7 @@ impl StudioApp {
             debug: debug || snap.debug,
             page: snap.page.min(PAGE_COUNT - 1),
             seen_page: snap.page,
+            watching: false,
             theme: snap.theme,
             seen_theme: snap.theme,
             styled: None,
@@ -219,6 +222,10 @@ impl StudioApp {
     fn update_previews(&mut self, visible: bool) {
         let modes = visible && self.page == 2;
         let claude = visible && self.page == 3;
+        if visible != self.watching {
+            self.watching = visible;
+            self.core.send(Command::WatchVolume(visible));
+        }
         if modes != self.preview_modes {
             self.preview_modes = modes;
             self.core.send(Command::PreviewModes(modes));

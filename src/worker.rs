@@ -349,6 +349,20 @@ impl Loop {
                 let (m, cv) = &*self.shared;
                 let mut s = m.lock();
                 if s.quit {
+                    // the last wishes, such as the screen off
+                    let last = std::mem::take(&mut s.commands);
+                    drop(s);
+                    const LINGER: Duration = Duration::from_millis(300);
+                    if self.link.is_some() && (!last.is_empty() || last_activity.elapsed() < LINGER) {
+                        for (cmd, args) in &last {
+                            if !self.send_command(*cmd, args) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        // closing the link at once may drop what is still on its way
+                        std::thread::sleep(LINGER);
+                    }
                     break;
                 }
                 if s.retry_now {
@@ -383,7 +397,7 @@ impl Loop {
                         cv.wait_for(&mut s, wait);
                     }
                     if s.quit {
-                        break;
+                        continue;
                     }
                 }
                 (s.want, s.config.clone())

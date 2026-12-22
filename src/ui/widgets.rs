@@ -960,6 +960,12 @@ impl<'a> Spin<'a> {
 
 /// ComboBox: a key with the current item and a popup list. Returns the picked index.
 pub fn combo(ui: &mut Ui, id_salt: &str, items: &[&str], current: usize, width: f32) -> Option<usize> {
+    combo_ex(ui, id_salt, items, current, width, |_, _, _| false)
+}
+
+/// A combo whose items may have a picture: `picture` paints that of an item into the rectangle
+/// and says whether there is one.
+pub fn combo_ex(ui: &mut Ui, id_salt: &str, items: &[&str], current: usize, width: f32, mut picture: impl FnMut(&Ui, usize, Rect) -> bool) -> Option<usize> {
     let p = pal();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 33.0), Sense::hover());
     let id = ui.make_persistent_id(id_salt);
@@ -982,22 +988,28 @@ pub fn combo(ui: &mut Ui, id_salt: &str, items: &[&str], current: usize, width: 
         .shadow(egui::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(40) });
     egui::Popup::from_toggle_button_response(&resp).frame(frame).width(width).gap(2.0).show(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        for (i, it) in items.iter().enumerate() {
-            let (r, resp) = ui.allocate_exact_size(vec2(width - 8.0, 32.0), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, 6, p.hover);
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for (i, it) in items.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(width - 8.0, 32.0), Sense::click());
+                if !ui.is_rect_visible(r) {
+                    continue;
+                }
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, 6, p.hover);
+                }
+                if i == current {
+                    ui.painter().rect_filled(r, 6, p.selection);
+                }
+                let fnt = if i == current { bold(13.0) } else { font(13.0) };
+                let left = if picture(ui, i, Rect::from_min_size(r.min + vec2(8.0, 4.0), vec2(30.0, 24.0))) { 46.0 } else { 10.0 };
+                let g = galley_elided(ui, it, fnt, p.text, r.width() - left - 10.0);
+                ui.painter().galley(pos2(r.left() + left, r.center().y - g.size().y / 2.0), g, p.text);
+                if resp.clicked() {
+                    picked = Some(i);
+                    ui.close();
+                }
             }
-            if i == current {
-                ui.painter().rect_filled(r, 6, p.selection);
-            }
-            let fnt = if i == current { bold(13.0) } else { font(13.0) };
-            let g = galley_elided(ui, it, fnt, p.text, r.width() - 20.0);
-            ui.painter().galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, p.text);
-            if resp.clicked() {
-                picked = Some(i);
-                ui.close();
-            }
-        }
+        });
     });
     picked
 }

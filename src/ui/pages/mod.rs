@@ -3,7 +3,7 @@
 mod claude;
 mod device;
 mod image;
-mod modes;
+pub(crate) mod modes;
 mod screen;
 mod settings;
 

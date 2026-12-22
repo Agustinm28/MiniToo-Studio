@@ -318,6 +318,8 @@ pub enum ModeView {
     Github(GithubView),
     Visualizer(VisualizerView),
     ClaudeStats(ClaudeStatsView),
+    /// the parts not shown, see [`sysmon::PARTS`]
+    Sysmon(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -341,6 +343,8 @@ pub enum ModeCommand {
     GithubClearToken,
     VisualizerStyle(i64),
     ClaudeStatsStyle(i64),
+    /// part, shown
+    SysmonShow(String, bool),
 }
 
 // ---------------------------------------------------------------------- host
