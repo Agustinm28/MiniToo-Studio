@@ -219,11 +219,25 @@ fn run_windows(core: &CoreHandle, args: &Args, start_hidden: bool) {
         }
         match window::run(core.clone(), &opts) {
             window::Exit::Quit => return,
-            window::Exit::Hidden => hidden = true,
+            window::Exit::Hidden => {
+                hidden = true;
+                release_memory();
+            }
         }
         if args.screenshot.is_some() {
             return;
         }
+    }
+}
+
+/// The graphics driver stays loaded after the window is gone: gives Windows back the memory it
+/// no longer touches.
+fn release_memory() {
+    #[cfg(windows)]
+    // SAFETY: our own process; the two maximum values mean "as little as possible"
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

@@ -86,6 +86,12 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
+/// The shortest time between two repaints: a fast mouse asks for hundreds a second.
+const FRAME: Duration = Duration::from_millis(16);
+/// News from the core wait this long to share a repaint, unless they answer the user.
+const NEWS: Duration = Duration::from_millis(100);
+const ANSWER: Duration = Duration::from_millis(500);
+
 /// Runs the window on the current thread until it is closed (see [`UiExit`]).
 pub fn run(core: CoreHandle, opts: &UiOptions) -> UiExit {
     // started hidden: no window until something asks for it (a hidden window cannot be
@@ -128,8 +134,13 @@ pub fn run(core: CoreHandle, opts: &UiOptions) -> UiExit {
             pixel::reset();
             cc.egui_ctx.set_theme(egui::Theme::Light);
             let ctx = cc.egui_ctx.clone();
-            core.set_repaint(Box::new(move || ctx.request_repaint()));
-            Ok(Box::new(StudioApp::new(core, debug, shot, app_exit)))
+            let acted = Arc::new(Mutex::new(Instant::now()));
+            let since = acted.clone();
+            core.set_repaint(Box::new(move || {
+                let answer = since.lock().unwrap().elapsed() < ANSWER;
+                ctx.request_repaint_after(if answer { Duration::ZERO } else { NEWS });
+            }));
+            Ok(Box::new(StudioApp::new(core, debug, shot, app_exit, acted)))
         }),
     );
     if let Err(e) = result {
@@ -166,16 +177,21 @@ struct StudioApp {
     script: Option<script::Script>,
     exit: Arc<Mutex<UiExit>>,
     closing: bool,
+    /// when the user last clicked, typed or scrolled
+    acted: Arc<Mutex<Instant>>,
+    painted: Instant,
 }
 
 impl StudioApp {
-    fn new(core: CoreHandle, debug: bool, shot: Option<PathBuf>, exit: Arc<Mutex<UiExit>>) -> Self {
+    fn new(core: CoreHandle, debug: bool, shot: Option<PathBuf>, exit: Arc<Mutex<UiExit>>, acted: Arc<Mutex<Instant>>) -> Self {
         let snap = core.snapshot();
         StudioApp {
             debug: debug || snap.debug,
             page: snap.page.min(PAGE_COUNT - 1),
             seen_page: snap.page,
             watching: false,
+            acted,
+            painted: Instant::now(),
             theme: snap.theme,
             seen_theme: snap.theme,
             styled: None,
@@ -358,6 +374,9 @@ impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.screenshot_step(&ctx);
+        if ctx.input(|i| i.pointer.any_down() || i.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)))) {
+            *self.acted.lock().unwrap() = Instant::now();
+        }
         let snap = self.core.snapshot();
         let p = Palette::of(self.theme);
         set_pal(p);
@@ -429,5 +448,7 @@ impl eframe::App for StudioApp {
 
         self.update_previews(!self.closing);
         self.tex.end_pass();
+        std::thread::sleep(FRAME.saturating_sub(self.painted.elapsed()));
+        self.painted = Instant::now();
     }
 }

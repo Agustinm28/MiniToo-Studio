@@ -148,7 +148,7 @@ pub fn anim_index(ctx: &egui::Context, count: usize, speed: u32) -> usize {
     let speed = speed.max(30) as f64;
     let ms = ctx.input(|i| i.time) * 1000.0;
     let idx = (ms / speed) as usize % count;
-    let next = speed - ms % speed;
+    let next = (speed - ms % speed).max(33.0); // several at once share a repaint
     ctx.request_repaint_after(Duration::from_millis(next.ceil() as u64 + 1));
     idx
 }

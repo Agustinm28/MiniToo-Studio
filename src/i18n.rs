@@ -241,8 +241,14 @@ fn load(code: &str) -> Option<Catalog> {
     Some(c)
 }
 
-/// Languages to choose from: (code, name), built-in first.
-pub fn available() -> Vec<(String, String)> {
+/// Languages to choose from: (code, name), built-in first. Looked up once, as reading a catalog
+/// leaks its strings: a new file in the user's folder shows after a restart.
+pub fn available() -> &'static [(String, String)] {
+    static LIST: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    LIST.get_or_init(find_available)
+}
+
+fn find_available() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = BUILTIN.iter().map(|(code, text)| (code.to_string(), Catalog::parse(code, text).name)).collect();
     for (code, path) in user_files() {
         if out.iter().any(|(c, _)| *c == code) {
@@ -608,5 +614,11 @@ mod tests {
         assert_eq!(format_date(&t, "%A, %-d %B"), "пятница, 9 октября");
         assert_eq!(format_date(&t, "%a %b"), "пт окт");
         assert_eq!(format_date(&t, "%p"), "PM");
+    }
+
+    #[test]
+    fn languages_are_read_once() {
+        assert!(std::ptr::eq(available(), available()));
+        assert!(available().iter().any(|(c, _)| c == "es"));
     }
 }
