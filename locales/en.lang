@@ -157,6 +157,7 @@ notify.unsupported = notification monitoring is not available on this platform
 notify.no_session_bus = D-Bus session bus unavailable: {error}
 notify.auth_failed = D-Bus authentication: {error}
 notify.bus_error = D-Bus: {error}
+notify.denied = Windows denies access to notifications (Settings → Privacy → Notifications)
 notify.interrupted = notification monitoring interrupted: {error}
 notify.monitor_failed = BecomeMonitor failed: {error}
 notify.bad_message = corrupt message
@@ -171,6 +172,7 @@ bluez.call_timeout = {call}: no reply in {secs} s
 bluez.bad_reply = could not parse the BlueZ reply: {error}
 bluez.device_not_found = speaker {mac} not found in BlueZ (pair it first)
 bluez.connect_failed = could not connect: {error}
+bluez.no_audio_device = Windows has no audio device for this speaker
 bluez.no_adapter = no Bluetooth adapter found
 
 # ---------------------------------------------------------------- status sounds (src/sound.rs)

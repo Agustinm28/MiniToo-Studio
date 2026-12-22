@@ -15,7 +15,11 @@ pub mod clock;
 pub mod github;
 pub mod nowplaying;
 pub mod pomodoro;
+#[cfg(windows)]
+pub mod smtc;
 pub mod sysmon;
+#[cfg(windows)]
+mod win_gpu;
 pub mod visualizer;
 
 use crate::claude::Session;

@@ -208,9 +208,11 @@ fn load_jxl(bytes: &[u8], max_frames: usize) -> Result<Animation, String> {
 /// Last resort for formats without a native decoder here (AVIF, HEIC, …): the system's
 /// ImageMagick, if installed. Only the first frame.
 fn load_external(path: &Path) -> Result<Animation, String> {
-    for tool in ["magick", "convert"] {
+    // on Windows `convert` is the system's disk converter
+    let tools: &[&str] = if cfg!(windows) { &["magick"] } else { &["magick", "convert"] };
+    for &tool in tools {
         let spec = format!("{}[0]", path.display());
-        let Ok(out) = std::process::Command::new(tool)
+        let Ok(out) = crate::platform::tool(tool)
             .args([spec.as_str(), "-auto-orient", "png:-"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -312,6 +314,15 @@ pub fn decimate(frames: Vec<Frame>, speed: u32) -> (Vec<Frame>, u32) {
     let keep = MAX_FRAMES;
     let picked: Vec<Frame> = (0..keep).map(|i| frames[i * count / keep].clone()).collect();
     (picked, ((speed as u64 * count as u64) / keep as u64).clamp(1, 0xffff) as u32)
+}
+
+/// The frames for the device (at most 92, rendering only those) and their speed.
+pub fn device_frames(anim: &Animation, crop: NRect, fit: Fit, pixel_art: bool) -> (Vec<Frame>, u32) {
+    let count = anim.frames.len();
+    let keep = count.min(MAX_FRAMES);
+    let frames = (0..keep).map(|i| render(&anim.frames[i * count / keep], crop, fit, pixel_art)).collect();
+    let speed = ((anim.average_delay() as u64 * count as u64) / keep.max(1) as u64).clamp(1, 0xffff) as u32;
+    (frames, speed)
 }
 
 /// A downscaled copy for the editor canvas (≤ `max` px on the long side), shared if small.

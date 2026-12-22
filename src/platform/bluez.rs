@@ -1,4 +1,4 @@
-//! BlueZ (§13.2, §13.3): battery via HFP, "connect as audio", discovery.
+//! BlueZ (§13.2, §13.3): battery via HFP, "connect as audio", discovery (also on Windows).
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatteryInfo {
@@ -18,7 +18,11 @@ pub async fn poll(mac: String) -> BatteryInfo {
             Err(_) => BatteryInfo::default(),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || windows::poll(&mac)).await.unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = mac;
         BatteryInfo::default()
@@ -31,7 +35,11 @@ pub async fn connect_audio(mac: String) -> Result<(), String> {
     {
         linux::connect_audio(&mac).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || windows::connect_audio(&mac)).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = mac;
         Err(tr!("bluez.unsupported").into())
@@ -65,10 +73,152 @@ pub async fn discover(secs: u64) -> Result<Vec<(String, String)>, String> {
     {
         linux::discover(secs).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // the inquiry blocks
+        tokio::task::spawn_blocking(move || windows::discover(secs)).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = secs;
         Err(tr!("bluez.unsupported").into())
+    }
+}
+
+#[cfg(windows)]
+pub mod windows {
+    use super::BatteryInfo;
+    use crate::platform::win_audio;
+    use windows_sys::Win32::Devices::Bluetooth::{
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+        BluetoothGetDeviceInfo,
+    };
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW,
+        CM_Get_Device_ID_List_SizeW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
+    };
+    use windows_sys::Win32::Foundation::{DEVPROPKEY, ERROR_NO_MORE_ITEMS, GetLastError};
+    use windows_sys::core::GUID;
+
+    /// Battery level of a hands-free device, as the Bluetooth settings show it (a byte, %).
+    const BATTERY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5), pid: 2 };
+
+    /// The device Windows knows under this MAC: `(name, paired)`.
+    fn known(mac: &str) -> Option<(String, bool)> {
+        let bytes = crate::transport::parse_mac(mac)?;
+        let mut info = BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
+        info.Address.Anonymous.ullLong = bytes.iter().fold(0, |a, b| (a << 8) | *b as u64);
+        // SAFETY: `dwSize` and the address are set, a null radio means any
+        if unsafe { BluetoothGetDeviceInfo(std::ptr::null_mut(), &mut info) } != 0 {
+            return None;
+        }
+        let len = info.szName.iter().position(|&c| c == 0).unwrap_or(info.szName.len());
+        Some((String::from_utf16_lossy(&info.szName[..len]), info.fAuthenticated != 0 || info.fRemembered != 0))
+    }
+
+    /// Bluetooth name of the speaker, which its audio endpoints carry.
+    pub fn device_name(mac: &str) -> Option<String> {
+        known(mac).map(|(name, _)| name).filter(|n| !n.is_empty())
+    }
+
+    fn battery(mac: &str) -> Option<u8> {
+        let hex = mac.replace(':', "").to_ascii_uppercase();
+        let filter: Vec<u16> = "BTHENUM\0".encode_utf16().collect();
+        let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+        // SAFETY: buffers have the sizes passed with them; ids are nul-terminated in the list
+        unsafe {
+            let mut len = 0;
+            if CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), flags) != CR_SUCCESS {
+                return None;
+            }
+            let mut ids = vec![0u16; len as usize];
+            if CM_Get_Device_ID_ListW(filter.as_ptr(), ids.as_mut_ptr(), len, flags) != CR_SUCCESS {
+                return None;
+            }
+            for id in ids.split_inclusive(|&c| c == 0).filter(|id| id.len() > 1) {
+                if !String::from_utf16_lossy(id).to_ascii_uppercase().contains(&hex) {
+                    continue;
+                }
+                let mut node = 0;
+                if CM_Locate_DevNodeW(&mut node, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+                    continue;
+                }
+                let (mut kind, mut value, mut size) = (0, 0u8, 1);
+                if CM_Get_DevNode_PropertyW(node, &BATTERY, &mut kind, &mut value, &mut size, 0) == CR_SUCCESS && value <= 100 {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn poll(mac: &str) -> BatteryInfo {
+        let Some((name, paired)) = known(mac) else { return BatteryInfo::default() };
+        BatteryInfo { percent: battery(mac), audio_connected: win_audio::connected(&name) || win_audio::connected(win_audio::USB_NAME), found: paired }
+    }
+
+    pub fn connect_audio(mac: &str) -> Result<(), String> {
+        let name = device_name(mac).unwrap_or_default();
+        match win_audio::reconnect(&name) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::tr!("bluez.no_audio_device").to_string()),
+            Err(e) => Err(e.message()),
+        }
+    }
+
+    /// Paired devices and those answering an inquiry: `(name, MAC)`, "Divoom" first, then paired.
+    pub fn discover(secs: u64) -> Result<Vec<(String, String)>, String> {
+        let mut found: Vec<(bool, bool, String, String)> = Vec::new();
+        // SAFETY: both structs are plain data with `dwSize` set; the handle is closed once
+        unsafe {
+            let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+                dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+                fReturnAuthenticated: 1,
+                fReturnRemembered: 1,
+                fReturnUnknown: 1,
+                fReturnConnected: 1,
+                fIssueInquiry: 1,
+                // units of 1.28 s, at most 48
+                cTimeoutMultiplier: (secs * 100 / 128).clamp(1, 48) as u8,
+                // every radio
+                hRadio: std::ptr::null_mut(),
+            };
+            let mut info = BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
+            let find = BluetoothFindFirstDevice(&params, &mut info);
+            if find.is_null() {
+                return match GetLastError() {
+                    ERROR_NO_MORE_ITEMS => Ok(Vec::new()),
+                    code => Err(tr!("bluez.discovery_failed", error = std::io::Error::from_raw_os_error(code as i32))),
+                };
+            }
+            loop {
+                let len = info.szName.iter().position(|&c| c == 0).unwrap_or(info.szName.len());
+                let name = String::from_utf16_lossy(&info.szName[..len]);
+                let other = !name.to_lowercase().contains("divoom");
+                let unpaired = info.fAuthenticated == 0 && info.fRemembered == 0;
+                found.push((other, unpaired, name, mac_string(info.Address.Anonymous.ullLong)));
+                if BluetoothFindNextDevice(find, &mut info) == 0 {
+                    break;
+                }
+            }
+            BluetoothFindDeviceClose(find);
+        }
+        found.sort();
+        Ok(found.into_iter().map(|(_, _, name, mac)| (name, mac)).collect())
+    }
+
+    fn mac_string(address: u64) -> String {
+        address.to_be_bytes()[2..].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn mac_round_trip() {
+            let mac = super::mac_string(0xB121_8105_E265);
+            assert_eq!(mac, "B1:21:81:05:E2:65");
+            assert_eq!(crate::transport::parse_mac(&mac), Some([0xB1, 0x21, 0x81, 0x05, 0xE2, 0x65]));
+        }
     }
 }
 

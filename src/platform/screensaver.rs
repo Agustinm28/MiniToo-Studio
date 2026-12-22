@@ -13,8 +13,46 @@ pub fn spawn_watch(rt: &tokio::runtime::Handle, on: Arc<dyn Fn(bool) + Send + Sy
             log::warn!("ScreenSaver.ActiveChanged: {e}");
         }
     });
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    rt.spawn(async move {
+        // ponytail: polled once a second; session notifications would need a message window
+        let mut locked = false;
+        loop {
+            if let Some(now) = windows::locked() {
+                if now != locked {
+                    locked = now;
+                    on(now);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (rt, on);
+}
+
+#[cfg(windows)]
+mod windows {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+
+    /// Whether this session is locked; `None` if Windows does not say.
+    pub fn locked() -> Option<bool> {
+        let mut buf = std::ptr::null_mut();
+        let mut len = 0;
+        // SAFETY: the buffer is read within `len` and freed once; null server is this machine
+        unsafe {
+            if WTSQuerySessionInformationW(std::ptr::null_mut(), WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buf, &mut len) == 0 {
+                return None;
+            }
+            let info = buf as *const WTSINFOEXW;
+            let state = (len as usize >= size_of::<WTSINFOEXW>() && (*info).Level == 1)
+                .then(|| (*info).Data.WTSInfoExLevel1.SessionFlags);
+            WTSFreeMemory(buf.cast());
+            state.map(|f| f == WTS_SESSIONSTATE_LOCK as i32)
+        }
+    }
 }
 
 /// Paths the signal is accepted on. KDE exports the service on both, so the same change may

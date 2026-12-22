@@ -71,7 +71,16 @@ pub fn spawn_monitor(rt: &tokio::runtime::Handle, on: NotifySink) -> MonitorGuar
         });
         MonitorGuard { task: Some(task.abort_handle()) }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let task = rt.spawn(async move {
+            if let Err(e) = super::win_notifications::run(on.clone()).await {
+                on(Err(e));
+            }
+        });
+        MonitorGuard { task: Some(task.abort_handle()) }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = rt;
         on(Err(tr!("notify.unsupported").into()));
@@ -80,13 +89,13 @@ pub fn spawn_monitor(rt: &tokio::runtime::Handle, on: NotifySink) -> MonitorGuar
 }
 
 pub struct MonitorGuard {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     task: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for MonitorGuard {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(task) = self.task.take() {
             task.abort();
         }

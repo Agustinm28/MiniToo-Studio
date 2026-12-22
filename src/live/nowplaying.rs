@@ -168,7 +168,7 @@ pub fn art_layer(art: &image::RgbaImage) -> Canvas {
 // ---------------------------------------------------------------------- the mode
 
 enum NpMsg {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     Polled {
         #[cfg(target_os = "linux")]
         conn: Option<zbus::Connection>,
@@ -265,7 +265,16 @@ impl NowPlaying {
                 Box::new(NpMsg::Polled { conn, result }) as ModeMsg
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            if self.polling {
+                self.poll_again = true;
+                return;
+            }
+            self.polling = true;
+            cx.spawn_blocking(|| Box::new(NpMsg::Polled { result: super::smtc::poll() }) as ModeMsg);
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (cx, &mut self.polling, &mut self.poll_again);
         }
@@ -304,6 +313,15 @@ impl NowPlaying {
         self.art_key = 0;
         self.art_pending = None;
         if url.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        if url.starts_with(super::smtc::ART_SCHEME) {
+            self.art_pending = Some(Instant::now());
+            cx.spawn_blocking(move || {
+                let image = super::smtc::thumbnail().and_then(|b| image::load_from_memory(&b).ok()).map(prepare_art);
+                Box::new(NpMsg::Art { url, image }) as ModeMsg
+            });
             return;
         }
         if let Some(path) = file_url_path(&url) {
@@ -457,12 +475,12 @@ impl LiveMode for NowPlaying {
             self.p.art_url.clear();
             self.art_pending = None;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.poll(cx);
             cx.timer(Duration::from_secs(1), TIMER_POLL);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             self.error = Some(tr!("nowplaying.err.unsupported").into());
             cx.set_status(self.status_text());
@@ -577,7 +595,15 @@ impl LiveMode for NowPlaying {
             });
             cx.timer(Duration::from_millis(300), TIMER_REPOLL);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            cx.spawn_blocking(move || {
+                super::smtc::control(method);
+                Box::new(()) as ModeMsg
+            });
+            cx.timer(Duration::from_millis(300), TIMER_REPOLL);
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = (cx, method);
     }
 

@@ -1,5 +1,8 @@
 //! MiniToo Studio: command line (§14.2), single instance, window / tray lifecycle.
 
+// no console window when started from Explorer or at sign-in
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod window;
 
 use minitoo::api::{Command, CoreHandle, Fit};
@@ -78,6 +81,13 @@ fn post(port: u16, path: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
 }
 
 fn main() {
+    // the output of commands goes to the terminal we were started from
+    #[cfg(windows)]
+    // SAFETY: no arguments to get wrong; without a parent console it just fails
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
     let had_config = minitoo::settings::config_path().exists();
     let mut settings = Settings::load();
     minitoo::i18n::init(&mut settings, had_config);
@@ -149,6 +159,13 @@ fn main() {
     if args.screenshot.is_none() && post(port, "/activate", b"").is_some() {
         println!("MiniToo Studio is already running");
         return;
+    }
+
+    // closing that terminal must not end the app
+    #[cfg(windows)]
+    if !args.debug && !args.headless {
+        // SAFETY: as above
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("minitoo").build().expect("tokio runtime");

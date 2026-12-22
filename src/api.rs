@@ -321,6 +321,19 @@ pub struct SettingsView {
     pub date_format: String,
 }
 
+/// The speaker's audio links on Windows: connected, and playing the sound of the computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoundLinks {
+    pub usb: bool,
+    pub bluetooth: bool,
+    pub on_usb: bool,
+    pub on_bluetooth: bool,
+    /// the chosen link is missing, the other one is in use
+    pub fallback: bool,
+    /// the user's choice: USB, or else Bluetooth; `None` keeps the output Windows had
+    pub choice: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub debug: bool,

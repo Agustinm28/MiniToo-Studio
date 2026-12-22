@@ -151,6 +151,7 @@ notify.unsupported = мониторинг уведомлений недосту�
 notify.no_session_bus = сессионная шина D-Bus недоступна: {error}
 notify.auth_failed = авторизация на шине D-Bus: {error}
 notify.bus_error = шина D-Bus: {error}
+notify.denied = Windows не даёт доступ к уведомлениям (Параметры → Конфиденциальность → Уведомления)
 notify.interrupted = мониторинг уведомлений прерван: {error}
 notify.monitor_failed = BecomeMonitor не удался: {error}
 notify.bad_message = повреждённое сообщение
@@ -165,6 +166,7 @@ bluez.call_timeout = {call}: нет ответа за {secs} с
 bluez.bad_reply = ответ BlueZ не разобран: {error}
 bluez.device_not_found = колонка {mac} не найдена в BlueZ (её нужно сначала сопрячь)
 bluez.connect_failed = не удалось подключить: {error}
+bluez.no_audio_device = в Windows нет аудиоустройства этой колонки
 bluez.no_adapter = Bluetooth-адаптер не найден
 
 # ---------------------------------------------------------------- status sounds (src/sound.rs)

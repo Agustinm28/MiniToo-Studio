@@ -2915,6 +2915,7 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "tray-icon",
+ "windows",
  "windows-sys 0.61.2",
  "xcap",
  "zbus",

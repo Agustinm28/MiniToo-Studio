@@ -38,6 +38,9 @@ struct Sampler {
     no_nvidia: bool,
     #[cfg(not(target_os = "linux"))]
     sys: Option<sysinfo::System>,
+    /// opened on the first sample; `Some(None)` without a graphics card
+    #[cfg(windows)]
+    gpu: Option<Option<super::win_gpu::Gpu>>,
 }
 
 struct SampleMsg {
@@ -324,7 +327,7 @@ fn amd_gpu() -> Option<(f64, f64, f64)> {
 /// `Err` when the tool is missing.
 #[cfg(target_os = "linux")]
 fn nvidia_smi() -> std::io::Result<Option<(f64, f64, f64, f64)>> {
-    let out = std::process::Command::new("nvidia-smi")
+    let out = crate::platform::tool("nvidia-smi")
         .args(["--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -366,6 +369,10 @@ impl Sampler {
             })
             .find_map(|c| c.temperature())
             .map(|t| t as f64);
+        #[cfg(windows)]
+        if let Some(gpu) = self.gpu.get_or_insert_with(super::win_gpu::Gpu::open) {
+            (out.gpu, out.gpu_temp, out.vram) = gpu.read();
+        }
         out
     }
 }

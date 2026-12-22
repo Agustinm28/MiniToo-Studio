@@ -213,6 +213,9 @@ pub type DoneFn = Box<dyn FnOnce(Result<(), String>) + Send>;
 pub struct Player {
     #[cfg(target_os = "linux")]
     current: Option<crate::platform::pipewire_util::PwThread>,
+    /// dropping it stops the playing thread
+    #[cfg(windows)]
+    current: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Player {
@@ -228,10 +231,78 @@ impl Player {
                 Err(e) => log::warn!("sound: {e}"),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let (stop, stopped) = std::sync::mpsc::channel();
+            self.current = Some(stop); // stops the previous sound
+            let mac = mac.to_string();
+            std::thread::spawn(move || done(windows::play(&mac, samples, stopped)));
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (mac, samples);
             done(Err(tr!("sound.unsupported").into()));
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::RATE;
+    use crate::platform::win_audio::USB_NAME;
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::time::Duration;
+
+    /// Plays on the speaker's audio output until the end or until `stopped` disconnects.
+    /// Which of the outputs `names` is the speaker: the USB cable if it is on it, else Bluetooth.
+    fn pick(names: &[String], bluetooth: Option<&str>) -> Option<usize> {
+        let find = |part: &str| names.iter().position(|n| n.contains(part));
+        find(USB_NAME).or_else(|| bluetooth.and_then(find))
+    }
+
+    pub fn play(mac: &str, samples: Vec<f32>, stopped: Receiver<()>) -> Result<(), String> {
+        let devices: Vec<_> = cpal::default_host().output_devices().map_err(|e| e.to_string())?.collect();
+        let names: Vec<String> = devices.iter().map(|d| d.description().map(|i| format!("{i}")).unwrap_or_default()).collect();
+        let name = crate::platform::bluez::windows::device_name(mac);
+        let device = pick(&names, name.as_deref()).map(|i| &devices[i]).ok_or("the speaker is not connected as audio")?;
+        let config = device.default_output_config().map_err(|e| e.to_string())?;
+        if config.sample_format() != cpal::SampleFormat::F32 {
+            return Err(format!("unsupported sample format {}", config.sample_format()));
+        }
+        let (channels, rate) = (config.channels() as usize, config.sample_rate());
+        let length = Duration::from_secs_f64(samples.len() as f64 / RATE as f64 + 0.2);
+        // nearest sample is enough for the 8-bit tunes
+        let step = RATE as f64 / rate as f64;
+        let mut at = 0.0f64;
+        let stream = device
+            .build_output_stream(
+                config.into(),
+                move |out: &mut [f32], _| {
+                    for frame in out.chunks_mut(channels) {
+                        frame.fill(samples.get(at as usize).copied().unwrap_or(0.0));
+                        at += step;
+                    }
+                },
+                |e| log::warn!("sound: {e}"),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        match stopped.recv_timeout(length) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) | Err(RecvTimeoutError::Timeout) => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn picks_the_output() {
+            let both = ["Speakers (Divoom MiniToo-Audio)".to_string(), "Speakers (Divoom Audio)".to_string()];
+            let bt = Some("Divoom MiniToo-Audio");
+            assert_eq!(super::pick(&both, bt), Some(1));
+            assert_eq!(super::pick(&both[..1], bt), Some(0));
+            assert_eq!(super::pick(&both[..1], None), None);
         }
     }
 }
