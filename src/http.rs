@@ -14,6 +14,8 @@ pub struct Request {
     /// without the query string
     pub path: String,
     pub body: Vec<u8>,
+    /// sent by a web page, see [`parse_request`]
+    pub from_web: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +55,7 @@ pub type Incoming = (Request, oneshot::Sender<Response>);
 fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Bad Request",
     }
@@ -67,11 +70,15 @@ pub async fn serve(port: u16, tx: mpsc::UnboundedSender<Incoming>) -> std::io::R
             let tx = tx.clone();
             tokio::spawn(async move {
                 let Some(req) = read_request(&mut sock).await else { return };
-                let (rtx, rrx) = oneshot::channel();
-                if tx.send((req, rtx)).is_err() {
-                    return;
-                }
-                let resp = rrx.await.unwrap_or_else(|_| Response::error(400, "shutting down"));
+                let resp = if req.from_web {
+                    Response::error(403, "requests from web pages are not allowed")
+                } else {
+                    let (rtx, rrx) = oneshot::channel();
+                    if tx.send((req, rtx)).is_err() {
+                        return;
+                    }
+                    rrx.await.unwrap_or_else(|_| Response::error(400, "shutting down"))
+                };
                 let head = format!(
                     "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     resp.status,
@@ -109,6 +116,10 @@ async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<Request> {
 }
 
 /// `(request, complete)`; `None` while the header is incomplete.
+///
+/// Any site open in a browser can send requests to 127.0.0.1. Browsers mark them with `Origin` or
+/// `Sec-Fetch-Site` (`none` when the user typed the address), and a site whose name was pointed at
+/// 127.0.0.1 gives itself away by `Host`. curl and our own client send none of these.
 pub fn parse_request(buf: &[u8]) -> Option<(Request, bool)> {
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&buf[..end]);
@@ -119,17 +130,23 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, bool)> {
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/").to_string();
     let mut length = 0usize;
+    let mut from_web = false;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                length = v.trim().parse().unwrap_or(0);
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "content-length" => length = v.parse().unwrap_or(0),
+                "origin" => from_web = true,
+                "sec-fetch-site" => from_web |= v != "none",
+                "host" => from_web |= !matches!(v.split(':').next(), Some("127.0.0.1" | "localhost")),
+                _ => {}
             }
         }
     }
     let body_start = end + 4;
     let complete = buf.len() >= body_start + length;
     let body = buf[body_start..buf.len().min(body_start + length)].to_vec();
-    Some((Request { method, path, body }, complete))
+    Some((Request { method, path, body, from_web }, complete))
 }
 
 /// Blocking request to the running instance: `(status, body)`, or `None` if nobody answers.
@@ -157,7 +174,7 @@ mod tests {
 
     #[test]
     fn parses_requests() {
-        let raw = b"POST /hook?x=1 HTTP/1.1\r\nHost: a\r\ncontent-length: 5\r\n\r\n{\"a\"";
+        let raw = b"POST /hook?x=1 HTTP/1.1\r\nHost: localhost:1\r\ncontent-length: 5\r\n\r\n{\"a\"";
         let (r, done) = parse_request(raw).unwrap();
         assert!(!done, "body incomplete");
         assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/hook"));
@@ -167,6 +184,17 @@ mod tests {
         assert!(done);
         assert_eq!(r.body, b"{\"a\"}");
         assert!(parse_request(b"GET / HTTP/1.1\r\n").is_none());
+    }
+
+    #[test]
+    fn spots_web_pages() {
+        let web = |headers: &str| parse_request(format!("POST /raw HTTP/1.1\r\n{headers}\r\n\r\n").as_bytes()).unwrap().0.from_web;
+        assert!(!web("Host: 127.0.0.1:47800\r\nUser-Agent: curl/8"));
+        assert!(!web("Host: localhost:47800\r\nSec-Fetch-Site: none"));
+        assert!(web("Host: 127.0.0.1:47800\r\norigin: https://example.com"));
+        assert!(web("Host: 127.0.0.1:47800\r\nOrigin: null"));
+        assert!(web("Host: 127.0.0.1:47800\r\nSec-Fetch-Site: cross-site"));
+        assert!(web("Host: evil.example:47800"));
     }
 
     #[test]
