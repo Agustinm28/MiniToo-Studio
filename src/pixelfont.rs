@@ -81,6 +81,7 @@ mod tests {
     #[test]
     fn metrics() {
         assert!(covers("ПРОВЕРКА"));
+        assert!(covers("¿QUÉ SEÑAL? ¡ÁTICO, MÚSICA, FRÍO, CAFÉ, ACCIÓN!"));
         assert!(covers("РАЗРЕШИТЬ BASH?"));
         assert!(!covers("abc"));
         assert_eq!(width("I", 0), 3);

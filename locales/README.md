@@ -1,7 +1,7 @@
 # Translations
 
 MiniToo Studio keeps every text in a catalog, one file per language: `en.lang` (English, also
-the fallback for anything missing) and `ru.lang` (Russian) are built into the program.
+the fallback for anything missing), `es.lang` (Spanish) and `ru.lang` (Russian) are built into the program.
 
 ## Making a translation
 

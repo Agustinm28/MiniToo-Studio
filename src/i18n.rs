@@ -31,7 +31,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 /// Built-in catalogs: (code, text).
-const BUILTIN: [(&str, &str); 2] = [("en", include_str!("../locales/en.lang")), ("ru", include_str!("../locales/ru.lang"))];
+const BUILTIN: [(&str, &str); 3] =
+    [("en", include_str!("../locales/en.lang")), ("es", include_str!("../locales/es.lang")), ("ru", include_str!("../locales/ru.lang"))];
 const DEFAULT: &str = "ru";
 const FALLBACK: &str = "en";
 
@@ -253,12 +254,26 @@ pub fn available() -> Vec<(String, String)> {
     out
 }
 
-/// The language of the system (`LC_ALL`, `LC_MESSAGES`, `LANG`) if there is a catalog for it,
+/// The language of the system (`LC_ALL`, `LC_MESSAGES`, `LANG`, or that of Windows) if there is a catalog for it,
 /// otherwise English.
 pub fn system_language() -> String {
     let env = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().filter_map(|k| std::env::var(k).ok()).find(|v| !v.trim().is_empty() && v != "C" && v != "POSIX");
-    let code = env.map(|v| base_code(&v)).unwrap_or_default();
+    let code = env.or_else(windows_language).map(|v| base_code(&v)).unwrap_or_default();
     if !code.is_empty() && (builtin(&code).is_some() || user_files().iter().any(|(c, _)| *c == code)) { code } else { FALLBACK.to_string() }
+}
+
+/// The display language of Windows, such as `es-AR`.
+fn windows_language() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        let mut buf = [0u16; 85];
+        // SAFETY: the buffer and its length match
+        let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, buf.as_mut_ptr(), buf.len() as i32, 0) };
+        (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 // ---------------------------------------------------------------------- current language
@@ -512,8 +527,9 @@ pub fn weekday_short<T: Datelike>(t: &T) -> String {
 /// Applies the language and formats from the settings at start-up. A configuration written
 /// before languages existed (no `ui/language`) keeps Russian.
 pub fn init(settings: &mut crate::settings::Settings, had_config: bool) {
-    if !settings.contains("ui/language") && had_config {
-        settings.set_string("ui/language", "ru");
+    if !settings.contains("ui/language") {
+        // written at once: otherwise the second start of a new install looks like an old one
+        settings.set_string("ui/language", if had_config { "ru" } else { "auto" });
     }
     set_language(&settings.string("ui/language", "auto"));
     set_formats(&settings.string("ui/timeFormat", "auto"), &settings.string("ui/dateFormat", "auto"));
@@ -559,12 +575,8 @@ mod tests {
     #[test]
     fn builtin_catalogs_match() {
         let en = Catalog::parse("en", builtin("en").unwrap());
-        let ru = Catalog::parse("ru", builtin("ru").unwrap());
         let strip = |k: &str| k.split('[').next().unwrap_or(k).to_string();
         let keys = |c: &Catalog| c.keys().map(strip).collect::<std::collections::BTreeSet<_>>();
-        let (ke, kr) = (keys(&en), keys(&ru));
-        assert!(ke.difference(&kr).next().is_none(), "missing in ru: {:?}", ke.difference(&kr).collect::<Vec<_>>());
-        assert!(kr.difference(&ke).next().is_none(), "missing in en: {:?}", kr.difference(&ke).collect::<Vec<_>>());
         // the same placeholders in both
         let places = |s: &str| {
             let mut v: Vec<String> = s.split('{').skip(1).filter_map(|p| p.split_once('}').map(|(n, _)| n.to_string())).filter(|n| !n.is_empty() && n != "n").collect();
@@ -572,12 +584,18 @@ mod tests {
             v.dedup();
             v
         };
-        for k in en.keys() {
-            let base = strip(k);
-            let r = ru.get(k).or_else(|| ru.get_plural(&base, 5)).unwrap_or("");
-            assert_eq!(places(en.get(k).unwrap()), places(r), "placeholders of {k}");
+        for (code, name) in [("ru", "Русский"), ("es", "Español")] {
+            let other = Catalog::parse(code, builtin(code).unwrap());
+            let (ke, ko) = (keys(&en), keys(&other));
+            assert!(ke.difference(&ko).next().is_none(), "missing in {code}: {:?}", ke.difference(&ko).collect::<Vec<_>>());
+            assert!(ko.difference(&ke).next().is_none(), "missing in en: {:?}", ko.difference(&ke).collect::<Vec<_>>());
+            for k in en.keys() {
+                let o = other.get(k).or_else(|| other.get_plural(&strip(k), 5)).unwrap_or("");
+                assert_eq!(places(en.get(k).unwrap()), places(o), "placeholders of {k} in {code}");
+            }
+            assert_eq!(other.name, name);
         }
-        assert_eq!((en.name.as_str(), ru.name.as_str()), ("English", "Русский"));
+        assert_eq!(en.name, "English");
     }
 
     #[test]
