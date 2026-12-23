@@ -960,3 +960,13 @@ design.frame.of = Cuadro {at} de {n}
 design.preview = Así se verá la animación
 design.save = Guardar
 design.saved = Guardado
+
+# ---------------------------------------------------------------- the newer faces and modes
+window.title = Ventana viva
+window.subtitle = un paisaje con el cielo real de tu ciudad
+blocks.title = Reloj de bloques
+blocks.subtitle = piezas que caen y arman la hora
+modes.blocks.hint = Cada minuto caen piezas nuevas y arman los números que cambian.
+aquarium.title = Pecera
+aquarium.subtitle = los peces sienten cuánto trabaja la PC
+modes.aquarium.hint = Cuanto más trabaja el procesador, más rápido nadan los peces. Desde 65° el agua se va poniendo roja.

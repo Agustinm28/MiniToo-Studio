@@ -994,3 +994,13 @@ design.frame.of = Frame {at} of {n}
 design.preview = How the animation will look
 design.save = Save
 design.saved = Saved
+
+# ---------------------------------------------------------------- the newer faces and modes
+window.title = Living window
+window.subtitle = a landscape under the real sky of your city
+blocks.title = Block clock
+blocks.subtitle = falling pieces build the time
+modes.blocks.hint = Every minute new pieces build the digits that change.
+aquarium.title = Aquarium
+aquarium.subtitle = the fish feel how hard the PC works
+modes.aquarium.hint = The busier the processor, the faster the fish swim. From 65° on, the water turns red step by step.

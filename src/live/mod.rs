@@ -10,7 +10,9 @@
 //! Everything scheduled while running is dropped when the mode stops (the slot's epoch moves
 //! on), so a stopped mode never gets stale callbacks.
 
+pub mod aquarium;
 pub mod atmosphere;
+pub mod blocks;
 pub mod claudestats;
 pub mod clock;
 pub mod forecast;
@@ -24,23 +26,21 @@ pub mod tools;
 #[cfg(windows)]
 mod win_gpu;
 pub mod visualizer;
+pub mod window;
 
+use crate::api::Anim;
 use crate::claude::Session;
 use crate::frame::Frame;
 use crate::settings::Settings;
 use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The modes that only inform, on the Studio tab. They take turns in the rotation.
-pub const STUDIO: [&str; 6] = ["clock", "weather", "atmosphere", "sysmon", "github", "claudestats"];
+pub const STUDIO: [&str; 9] = ["clock", "weather", "window", "blocks", "aquarium", "atmosphere", "sysmon", "github", "claudestats"];
 
 pub type ModeMsg = Box<dyn Any + Send>;
-
-/// Order of modes in the UI list and their ids (§16.9).
-pub const MODE_IDS: [&str; 12] =
-    ["clock", "weather", "sysmon", "nowplaying", "atmosphere", "pomodoro", "stopwatch", "countdown", "scoreboard", "claudestats", "github", "visualizer"];
 
 /// What a mode delivers back to the controller loop.
 pub enum ModeEventKind {
@@ -108,6 +108,12 @@ impl ModeCx<'_> {
     /// every new published frame.
     pub fn device_frames_changed(&mut self) {
         self.out.device_changed = true;
+    }
+
+    /// Puts a new loop in `anim`: the speaker gets it and repeats it.
+    pub fn show_loop(&mut self, anim: &mut Anim, frames: Vec<Frame>, speed: u32) {
+        *anim = Anim { frames: Arc::new(frames), speed, revision: anim.revision + 1 };
+        self.device_frames_changed();
     }
 
     /// A card shown over every mode for `ms` milliseconds.
@@ -354,7 +360,7 @@ pub struct ClaudeStatsView {
 pub struct AtmosphereView {
     /// index into [`atmosphere::SCENES`]
     pub scene: usize,
-    pub anim: crate::api::Anim,
+    pub anim: Anim,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -365,6 +371,8 @@ pub enum ModeView {
     /// its city is the one of the clock
     Weather,
     Atmosphere(AtmosphereView),
+    /// a loop and nothing to choose
+    Loop(Anim),
     NowPlaying(NowPlayingView),
     Pomodoro(PomodoroView),
     Timer(TimerView),
@@ -446,6 +454,9 @@ impl ModeHost {
             Box::<forecast::Forecast>::default(),
             Box::new(sysmon::SystemMonitor::new()),
             Box::new(nowplaying::NowPlaying::new()),
+            Box::<window::Window>::default(),
+            Box::<blocks::Blocks>::default(),
+            Box::<aquarium::Aquarium>::default(),
             Box::<atmosphere::Atmosphere>::default(),
             Box::new(pomodoro::Pomodoro::new()),
             Box::new(tools::Timer::stopwatch()),
@@ -602,6 +613,62 @@ impl ModeHost {
 
     pub fn streaming(&self, id: &str) -> bool {
         self.get(id).is_some_and(|s| s.mode.streaming())
+    }
+}
+
+/// How long the last frame of [`Once`] stands before the speaker would start over, ms.
+const HOLD: u32 = 2000;
+/// From this token on, timers are of [`Once`].
+const ONCE: u64 = 1 << 40;
+
+/// An animation that runs once. The speaker repeats whatever it gets, so the last frame stands for
+/// a while at the end, and meanwhile goes out alone.
+#[derive(Default)]
+pub struct Once {
+    frames: Vec<Frame>,
+    step: u32,
+    /// playing since
+    since: Option<Instant>,
+    run: u64,
+}
+
+impl Once {
+    pub fn play(&mut self, cx: &mut ModeCx, frames: Vec<Frame>, step: u32) {
+        *self = Once { frames, step, since: Some(Instant::now()), run: self.run + 1 };
+        cx.device_frames_changed();
+        cx.timer(Duration::from_millis(step as u64), ONCE + self.run);
+    }
+
+    /// The frame of this moment, for the app.
+    pub fn publish(&self, cx: &mut ModeCx) {
+        let at = self.since.map_or(usize::MAX, |s| s.elapsed().as_millis() as usize / self.step.max(1) as usize);
+        if let Some(f) = self.frames.get(at).or(self.frames.last()) {
+            cx.publish(f.clone());
+        }
+    }
+
+    /// False if the timer is not one of these.
+    pub fn on_timer(&mut self, cx: &mut ModeCx, token: u64) -> bool {
+        if token == ONCE + self.run {
+            self.publish(cx);
+            if self.since.is_some_and(|s| s.elapsed().as_millis() as u32 >= self.frames.len() as u32 * self.step + HOLD / 2) {
+                self.since = None;
+                cx.device_frames_changed();
+            } else {
+                cx.timer(Duration::from_millis(self.step as u64), token);
+            }
+        }
+        token >= ONCE
+    }
+
+    pub fn device_frames(&self) -> Option<(Vec<Frame>, u32)> {
+        let last = self.frames.last()?;
+        if self.since.is_none() {
+            return Some((vec![last.clone()], 1000));
+        }
+        let mut all = self.frames.clone();
+        all.resize(all.len() + (HOLD / self.step) as usize, last.clone());
+        Some((all, self.step))
     }
 }
 

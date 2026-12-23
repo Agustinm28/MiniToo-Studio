@@ -3,7 +3,7 @@
 
 use super::{area, city};
 use crate::api::{Builtin, GAME_KEYS, SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
-use crate::live::{STUDIO, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
+use crate::live::{STUDIO, AtmosphereView, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
 use crate::ui::Cx;
 use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::{self, PixStyle};
@@ -59,6 +59,9 @@ pub fn icon_of(id: &str) -> &'static str {
         "clock" | "stopwatch" | "countdown" => "clock",
         "weather" => "sun",
         "atmosphere" => "moon",
+        "window" => "window",
+        "blocks" => "blocks",
+        "aquarium" => "fish",
         "sysmon" => "sysmon",
         "nowplaying" => "music",
         "pomodoro" => "timer",
@@ -305,7 +308,7 @@ fn mode_card(ui: &mut Ui, cx: &mut Cx, m: &ModeInfo) {
             let (rect, _) = ui.allocate_exact_size(vec2(if two_cols { fs.x } else { width }, fs.y), Sense::hover());
             let glass = w::paint_screen_frame(ui.painter(), pos2(rect.center().x - fs.x / 2.0, rect.top()), factor, on_device, false);
             let playing = match &m.view {
-                ModeView::Atmosphere(v) => textures::anim_frame(ui.ctx(), &v.anim).map(|(_, f)| f),
+                ModeView::Atmosphere(AtmosphereView { anim, .. }) | ModeView::Loop(anim) => textures::anim_frame(ui.ctx(), anim).map(|(_, f)| f),
                 _ => None,
             };
             if let Some(f) = playing.or(m.frame.as_ref()) {
@@ -1008,7 +1011,7 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
         ui.spacing_mut().item_spacing.y = 10.0;
         match (&view, selected) {
             (ModeView::Clock(v), _) => clock_settings(ui, cx, v),
-            (ModeView::Weather, _) => {
+            (ModeView::Weather, _) | (_, "window") => {
                 if let Some(v) = city::view(cx) {
                     city::line(ui, cx, &v);
                 }
@@ -1021,6 +1024,12 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
                 w::hint_small(ui, tr!("modes.atmosphere.hint"), 11.0);
             }
             (ModeView::NowPlaying(v), _) => player_settings(ui, cx, v),
+            (ModeView::Loop(_), "aquarium") => {
+                w::hint(ui, tr!("modes.aquarium.hint"));
+            }
+            (_, "blocks") => {
+                w::hint(ui, tr!("modes.blocks.hint"));
+            }
             (ModeView::Pomodoro(v), _) => pomodoro_settings(ui, cx, v),
             (ModeView::Timer(v), id) => timer_settings(ui, cx, id, v),
             (ModeView::Score(v), _) => score_settings(ui, cx, v),

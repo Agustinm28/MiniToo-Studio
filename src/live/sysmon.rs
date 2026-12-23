@@ -50,8 +50,47 @@ struct SampleMsg {
     reading: Reading,
 }
 
+/// The sampler, which travels to the blocking pool and back: one reading at a time.
+pub(super) struct Sensors(Option<Sampler>);
+
+impl Default for Sensors {
+    fn default() -> Self {
+        Sensors(Some(Sampler::default()))
+    }
+}
+
+impl Sensors {
+    pub fn start(&mut self, cx: &mut ModeCx) {
+        // a sample still running when the mode stopped never came back
+        self.0.get_or_insert_with(Sampler::default);
+        self.sample(cx);
+    }
+
+    /// The reading comes as a message, for [`Self::take`].
+    pub fn sample(&mut self, cx: &mut ModeCx) {
+        let Some(mut sampler) = self.0.take() else { return };
+        cx.spawn_blocking(move || {
+            let reading = sampler.read();
+            Box::new(SampleMsg { sampler, reading }) as ModeMsg
+        });
+    }
+
+    pub fn take(&mut self, msg: ModeMsg) -> Option<Reading> {
+        let SampleMsg { sampler, reading } = *msg.downcast::<SampleMsg>().ok()?;
+        self.0 = Some(sampler);
+        Some(reading)
+    }
+}
+
+/// Which of the levels that start at `steps` the value `v` is in, coming from `now`. It has to go
+/// `margin` below a step to leave it, so it does not jump to and fro.
+pub(super) fn level(now: usize, v: f64, steps: &[f64], margin: f64) -> usize {
+    let of = |v: f64| steps.iter().filter(|s| v >= **s).count();
+    of(v).max(of(v + margin).min(now))
+}
+
 pub struct SystemMonitor {
-    sampler: Option<Sampler>,
+    sensors: Sensors,
     cpu: f64,
     cpu_temp: Option<f64>,
     gpu: Option<f64>,
@@ -73,7 +112,7 @@ impl Default for SystemMonitor {
 impl SystemMonitor {
     pub fn new() -> Self {
         SystemMonitor {
-            sampler: Some(Sampler::default()),
+            sensors: Sensors::default(),
             cpu: 0.0,
             cpu_temp: None,
             gpu: None,
@@ -84,15 +123,6 @@ impl SystemMonitor {
             history: VecDeque::new(),
             hidden: Vec::new(),
         }
-    }
-
-    fn sample(&mut self, cx: &mut ModeCx) {
-        // one sample at a time: the sampler travels to the blocking pool and back
-        let Some(mut sampler) = self.sampler.take() else { return };
-        cx.spawn_blocking(move || {
-            let reading = sampler.read();
-            Box::new(SampleMsg { sampler, reading }) as ModeMsg
-        });
     }
 
     /// Applies a reading (also used to render offscreen).
@@ -213,11 +243,7 @@ impl LiveMode for SystemMonitor {
     fn start(&mut self, cx: &mut ModeCx) {
         self.history.clear();
         self.hidden = cx.settings.list("sysmon/hidden");
-        // a sample still running when the mode stopped never came back
-        if self.sampler.is_none() {
-            self.sampler = Some(Sampler::default());
-        }
-        self.sample(cx);
+        self.sensors.start(cx);
         cx.timer(EVERY, TICK);
     }
 
@@ -229,15 +255,13 @@ impl LiveMode for SystemMonitor {
 
     fn on_timer(&mut self, cx: &mut ModeCx, token: u64) {
         if token == TICK {
-            self.sample(cx);
+            self.sensors.sample(cx);
             cx.timer(EVERY, TICK);
         }
     }
 
     fn on_message(&mut self, cx: &mut ModeCx, msg: ModeMsg) {
-        let Ok(msg) = msg.downcast::<SampleMsg>() else { return };
-        let SampleMsg { sampler, reading } = *msg;
-        self.sampler = Some(sampler);
+        let Some(reading) = self.sensors.take(msg) else { return };
         self.apply(&reading);
         self.render(cx);
     }
@@ -425,6 +449,12 @@ mod tests {
         assert_eq!((n.0, n.1), (15.0, 54.0));
         assert_eq!(n.3, 8192.0 * 1024.0 * 1024.0);
         assert!(parse_nvidia("").is_none());
+    }
+
+    #[test]
+    fn levels_do_not_flutter() {
+        let l = |now, v| level(now, v, &[20.0, 50.0], 5.0);
+        assert_eq!([l(0, 19.0), l(0, 21.0), l(1, 16.0), l(1, 14.0), l(0, 90.0), l(2, 46.0), l(2, 3.0)], [0, 1, 1, 0, 2, 2, 0]);
     }
 
     #[test]

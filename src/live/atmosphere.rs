@@ -8,17 +8,17 @@ use crate::frame::{Frame, HEIGHT, WIDTH};
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
-const W: usize = WIDTH / 2;
-const H: usize = HEIGHT / 2;
+pub(super) const W: usize = WIDTH / 2;
+pub(super) const H: usize = HEIGHT / 2;
 /// frames of a loop
-const N: usize = 60;
-const STEP: u32 = 80;
+pub(super) const N: usize = 60;
+pub(super) const STEP: u32 = 80;
 
 /// text keys
 pub const SCENES: [&str; 6] = ["atmosphere.rain", "atmosphere.fire", "atmosphere.stars", "atmosphere.snow", "atmosphere.aurora", "atmosphere.sea"];
 
 /// A fixed random number from 0 to 1 for every `n`.
-fn rnd(n: usize) -> f32 {
+pub(super) fn rnd(n: usize) -> f32 {
     let mut x = (n as u32).wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
     x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
     x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
@@ -26,19 +26,18 @@ fn rnd(n: usize) -> f32 {
 }
 
 /// `n`th number of thing `i`.
-fn of(i: usize, n: usize) -> f32 {
+pub(super) fn of(i: usize, n: usize) -> f32 {
     rnd(i * 16 + n)
 }
 
-struct Picture(Vec<Color>);
+pub(super) struct Picture(pub Vec<Color>);
 
 impl Picture {
-    fn sky(top: u32, bottom: u32) -> Self {
-        let (a, b) = (Color::hex(top), Color::hex(bottom));
+    pub fn sky(a: Color, b: Color) -> Self {
         Picture((0..W * H).map(|i| a.mix(b, (i / W) as f32 / (H - 1) as f32)).collect())
     }
 
-    fn dot(&mut self, x: f32, y: f32, c: Color, part: f32) {
+    pub fn dot(&mut self, x: f32, y: f32, c: Color, part: f32) {
         let (x, y) = (x.floor(), y.floor());
         if x >= 0.0 && y >= 0.0 && x < W as f32 && y < H as f32 {
             let p = &mut self.0[y as usize * W + x as usize];
@@ -47,10 +46,10 @@ impl Picture {
     }
 
     /// Everything below a line of heights.
-    fn ground(&mut self, top: impl Fn(f32) -> f32, c: u32) {
+    pub fn ground(&mut self, top: impl Fn(f32) -> f32, c: Color) {
         for x in 0..W {
             for y in (top(x as f32).max(0.0) as usize)..H {
-                self.0[y * W + x] = Color::hex(c);
+                self.0[y * W + x] = c;
             }
         }
     }
@@ -64,8 +63,17 @@ impl Picture {
         }
     }
 
+    pub fn oval(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color) {
+        for i in 0..W * H {
+            let (x, y) = ((i % W) as f32, (i / W) as f32);
+            if ((x - cx) / rx).hypot((y - cy) / ry) <= 1.0 {
+                self.0[i] = c;
+            }
+        }
+    }
+
     /// With 32 steps a colour: smaller, or the speaker would not get all frames.
-    fn frame(&self) -> Frame {
+    pub fn frame(&self) -> Frame {
         let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
@@ -77,8 +85,23 @@ impl Picture {
     }
 }
 
+/// Rain down to the line `below`.
+pub(super) fn drops(p: &mut Picture, t: usize, below: f32) {
+    for i in 100..190 {
+        let near = i % 3 == 0;
+        let turns = if near { 4.0 } else { 3.0 };
+        let head = (of(i, 1) + turns * t as f32 / N as f32).fract() * 76.0 - 4.0;
+        for k in 0..if near { 5 } else { 3 } {
+            let y = head - k as f32;
+            if y < below {
+                p.dot((of(i, 0) * 96.0 - y * 0.2).rem_euclid(96.0), y, Color::hex(0x9cc4f0), if near { 0.55 } else { 0.28 });
+            }
+        }
+    }
+}
+
 fn rain(t: usize) -> Picture {
-    let mut p = Picture::sky(0x070c1a, 0x1c2c44);
+    let mut p = Picture::sky(Color::hex(0x070c1a), Color::hex(0x1c2c44));
     // houses with some windows lit
     for house in 0..10 {
         let top = 26 + (of(house, 0) * 18.0) as usize;
@@ -90,7 +113,7 @@ fn rain(t: usize) -> Picture {
             }
         }
     }
-    p.ground(|_| 56.0, 0x101a2c);
+    p.ground(|_| 56.0, Color::hex(0x101a2c));
     for i in 0..18 {
         let age = (t + (of(i, 1) * 60.0) as usize) % 15;
         let (x, y) = (of(i, 0) * W as f32, 57.0 + of(i, 2) * 7.0);
@@ -100,17 +123,7 @@ fn rain(t: usize) -> Picture {
             }
         }
     }
-    for i in 100..190 {
-        let near = i % 3 == 0;
-        let turns = if near { 4.0 } else { 3.0 };
-        let head = (of(i, 1) + turns * t as f32 / N as f32).fract() * 76.0 - 4.0;
-        for k in 0..if near { 5 } else { 3 } {
-            let y = head - k as f32;
-            if y < 60.0 {
-                p.dot((of(i, 0) * 96.0 - y * 0.2).rem_euclid(96.0), y, Color::hex(0x9cc4f0), if near { 0.55 } else { 0.28 });
-            }
-        }
-    }
+    drops(&mut p, t, 60.0);
     p
 }
 
@@ -127,7 +140,7 @@ fn noise(x: f32, y: f32, seed: usize) -> f32 {
 fn fire(t: usize) -> Picture {
     let at = t as f32 / N as f32;
     let ramp = [0x07050a, 0x3a0a08, 0x9c1c08, 0xe8560c, 0xffa81e, 0xffe678, 0xfffbe0].map(Color::hex);
-    let mut p = Picture::sky(0, 0);
+    let mut p = Picture::sky(Color::hex(0), Color::hex(0));
     for (i, c) in p.0.iter_mut().enumerate() {
         let (x, y) = ((i % W) as f32, (i / W) as f32);
         let up = 1.0 - y / (H - 1) as f32;
@@ -148,7 +161,7 @@ fn fire(t: usize) -> Picture {
     p
 }
 
-fn star_field(p: &mut Picture, count: usize, below: f32, t: usize) {
+pub(super) fn star_field(p: &mut Picture, count: usize, below: f32, t: usize) {
     for i in 0..count {
         let turns = 1.0 + (of(i, 2) * 3.0).floor();
         let light = 0.55 + 0.45 * (TAU * (turns * t as f32 / N as f32 + of(i, 3))).sin();
@@ -164,7 +177,7 @@ fn star_field(p: &mut Picture, count: usize, below: f32, t: usize) {
 }
 
 fn stars(t: usize) -> Picture {
-    let mut p = Picture::sky(0x04061a, 0x221e4e);
+    let mut p = Picture::sky(Color::hex(0x04061a), Color::hex(0x221e4e));
     star_field(&mut p, 80, 56.0, t);
     let sky = Color::hex(0x080a22);
     p.disc(63.0, 14.0, 7.0, |_| Color::hex(0xf4ecc4));
@@ -176,13 +189,26 @@ fn stars(t: usize) -> Picture {
             p.dot(8.0 + at, 6.0 + at * 0.45, Color::WHITE, 0.9 - k as f32 * 0.1);
         }
     }
-    p.ground(|x| 54.0 + 4.0 * (x / 9.0).sin() + 2.0 * (x / 4.3 + 1.0).sin(), 0x060812);
+    p.ground(|x| 54.0 + 4.0 * (x / 9.0).sin() + 2.0 * (x / 4.3 + 1.0).sin(), Color::hex(0x060812));
     p
 }
 
+pub(super) fn flakes(p: &mut Picture, t: usize) {
+    for i in 100..190 {
+        let near = i % 4 == 0;
+        let at = t as f32 / N as f32;
+        let y = (of(i, 1) + if near { 2.0 } else { 1.0 } * at).fract() * 68.0 - 2.0;
+        let x = of(i, 0) * W as f32 + 2.5 * (TAU * (at + of(i, 2))).sin();
+        p.dot(x, y, Color::WHITE, if near { 1.0 } else { 0.6 });
+        if near {
+            p.dot(x + 1.0, y, Color::WHITE, 0.6);
+        }
+    }
+}
+
 fn snow(t: usize) -> Picture {
-    let mut p = Picture::sky(0x182444, 0x6c7ea6);
-    p.ground(|x| 48.0 + 3.0 * (x / 13.0).sin(), 0xa8b8d6);
+    let mut p = Picture::sky(Color::hex(0x182444), Color::hex(0x6c7ea6));
+    p.ground(|x| 48.0 + 3.0 * (x / 13.0).sin(), Color::hex(0xa8b8d6));
     for tree in 0..7 {
         let (x, base) = (5.0 + tree as f32 * 11.5 + of(tree, 0) * 4.0, 50.0 + of(tree, 1) * 5.0);
         let tall = 13 + (of(tree, 2) * 9.0) as i32;
@@ -195,23 +221,14 @@ fn snow(t: usize) -> Picture {
         }
         p.dot(x, base, Color::hex(0x2a1c14), 1.0);
     }
-    p.ground(|x| 56.0 + 2.0 * (x / 10.0 + 2.0).sin(), 0xe6eefa);
-    for i in 100..190 {
-        let near = i % 4 == 0;
-        let at = t as f32 / N as f32;
-        let y = (of(i, 1) + if near { 2.0 } else { 1.0 } * at).fract() * 68.0 - 2.0;
-        let x = of(i, 0) * W as f32 + 2.5 * (TAU * (at + of(i, 2))).sin();
-        p.dot(x, y, Color::WHITE, if near { 1.0 } else { 0.6 });
-        if near {
-            p.dot(x + 1.0, y, Color::WHITE, 0.6);
-        }
-    }
+    p.ground(|x| 56.0 + 2.0 * (x / 10.0 + 2.0).sin(), Color::hex(0xe6eefa));
+    flakes(&mut p, t);
     p
 }
 
 fn aurora(t: usize) -> Picture {
     let at = t as f32 / N as f32;
-    let mut p = Picture::sky(0x030818, 0x0c2434);
+    let mut p = Picture::sky(Color::hex(0x030818), Color::hex(0x0c2434));
     star_field(&mut p, 45, 48.0, t);
     for (band, (low, high, base)) in [(0x38f0a0, 0x7c4ce0, 34.0), (0x30d8c8, 0xc050c8, 24.0)].into_iter().enumerate() {
         let b = band as f32;
@@ -226,14 +243,14 @@ fn aurora(t: usize) -> Picture {
             }
         }
     }
-    p.ground(|x| 50.0 - 7.0 * (x / 11.0).sin().abs() - 3.0 * (x / 5.0 + 1.0).sin().abs() + x * 0.05, 0x040a12);
+    p.ground(|x| 50.0 - 7.0 * (x / 11.0).sin().abs() - 3.0 * (x / 5.0 + 1.0).sin().abs() + x * 0.05, Color::hex(0x040a12));
     p
 }
 
 fn sea(t: usize) -> Picture {
     const LINE: usize = 34;
     let at = t as f32 / N as f32;
-    let mut p = Picture::sky(0x3a2460, 0xffa860);
+    let mut p = Picture::sky(Color::hex(0x3a2460), Color::hex(0xffa860));
     // the sky ends at the horizon
     for y in 0..LINE {
         let c = Color::hex(0x3a2460).mix(Color::hex(0xff9c5c), y as f32 / LINE as f32);

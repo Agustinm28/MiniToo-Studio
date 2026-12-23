@@ -52,6 +52,11 @@ pub fn parse_days(v: &serde_json::Value) -> Vec<Day> {
 }
 
 impl Forecast {
+    /// WMO code of the weather now.
+    pub(super) fn code(&self) -> Option<i64> {
+        self.data.as_ref().map(|d| d.0.code)
+    }
+
     fn fetch(&mut self, cx: &mut ModeCx) {
         self.wait = RETRY_TICKS;
         let Some(city) = self.city.clone() else { return };
