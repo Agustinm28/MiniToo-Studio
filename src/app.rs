@@ -2734,6 +2734,38 @@ impl Controller {
         }
     }
 
+    fn design_save(&mut self, png: &[u8], name: &str, replaces: Option<String>, send: bool) -> Result<(), String> {
+        let name = community::clean(name);
+        let path = community::temp_file(&format!("{}.png", if name.is_empty() { "MiniToo" } else { &name }), png)?;
+        let added = self.gallery.add_design(&path, replaces.as_deref());
+        let _ = std::fs::remove_file(&path);
+        let _ = path.parent().map(std::fs::remove_dir);
+        let (id, replaced) = added.ok_or_else(|| tr!("design.not_saved").to_string())?;
+        if let (true, Some(old)) = (replaced, replaces) {
+            // what showed the drawing goes on with the new one
+            let (before, now) = (format!("image:{old}"), format!("image:{id}"));
+            let mut rules = self.app_rules.iter_mut().filter(|r| r.mode == before).peekable();
+            if rules.peek().is_some() {
+                rules.for_each(|r| r.mode = now.clone());
+                self.app_rules_changed();
+            }
+            if let Some(d) = self.image.as_mut().filter(|d| d.id == old) {
+                d.id.clear();
+                d.source.id.clear();
+            }
+        }
+        if let (Some(e), Some(p)) = (self.gallery.entry(&id), self.gallery.file_path(&id)) {
+            let s = e.settings.unwrap_or(ItemSettings { fit: Fit::Crop, pixel_art: true, crop: media::default_crop(e.width, e.height) });
+            self.gallery.update(&id, s, crate::gallery::render_file(&p, Some(s)));
+        }
+        self.gallery_changed = true;
+        self.schedule_gallery_save();
+        if send && let Some(p) = self.gallery.file_path(&id) {
+            self.open_image(p, AfterLoad::Send(None));
+        }
+        Ok(())
+    }
+
     fn community_event(&mut self, serial: u64, ev: community::Event) {
         let current = serial == self.community_serial;
         match ev {
@@ -3003,6 +3035,7 @@ impl Controller {
                 | Command::GallerySend(_)
                 | Command::FolderSend(_)
                 | Command::CommunityGet(_, true)
+                | Command::DesignSave { send: true, .. }
                 | Command::Builtin(_)
                 | Command::Scoreboard { .. }
         ) {
@@ -3401,6 +3434,11 @@ impl Controller {
                 self.settings.set_int("community/fit", f as i64);
             }
             Command::CommunityGet(id, send) => self.community_get(id, send),
+            Command::DesignSave { png, name, replaces, send } => {
+                if let Err(e) = self.design_save(&png, &name, replaces, send) {
+                    self.add_log(e);
+                }
+            }
             Command::FolderOpen(p) => self.open_image(p, AfterLoad::Nothing),
             Command::FolderSend(p) => self.open_image(p, AfterLoad::Send(None)),
 

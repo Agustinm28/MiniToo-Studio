@@ -39,6 +39,8 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
 - 🌐 **Community.** Search and browse the works of the Divoom community without an account, always
   with their author, and send one to the speaker or keep it in the gallery. The service is not
   official and may change; encrypted works are left out.
+- ✏️ **Drawing.** Pixel art at 40×32, 80×64 or 160×128 points: pencil, eraser, fill, colour picker,
+  undo, and up to 92 frames with a live preview. Any picture of the gallery opens as a drawing.
 - 🖥️ **Screen mirroring.** Pick a monitor or a window through the desktop portal and stream an
   area of it at up to 20 fps. The choice is remembered, so the dialog shows up only once.
 - ⏱️ **Live modes** that draw themselves and keep the speaker up to date:

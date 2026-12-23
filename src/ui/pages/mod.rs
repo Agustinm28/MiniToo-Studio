@@ -2,6 +2,7 @@
 
 mod claude;
 mod community;
+mod design;
 mod device;
 mod image;
 pub(crate) mod modes;
@@ -21,6 +22,7 @@ pub struct Pages {
     device: device::State,
     settings: settings::State,
     community: community::State,
+    design: design::State,
 }
 
 impl Pages {
@@ -31,6 +33,7 @@ impl Pages {
             2 => modes::show(ui, cx, &mut self.modes),
             3 => claude::show(ui, cx, &mut self.claude),
             6 => community::show(ui, cx, &mut self.community),
+            7 => design::show(ui, cx, &mut self.design),
             4 => device::show(ui, cx, &mut self.device),
             _ => settings::show(ui, cx, &mut self.settings),
         }

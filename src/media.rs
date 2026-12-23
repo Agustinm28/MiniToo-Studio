@@ -235,12 +235,22 @@ pub fn probe(path: &Path) -> Option<(u32, u32, u32)> {
     let head = r.fill_buf().ok()?.to_vec();
     if let Ok(fmt) = image::guess_format(&head) {
         if let Ok((w, h)) = image::ImageReader::with_format(r, fmt).into_dimensions() {
-            let frames = if fmt == image::ImageFormat::Gif { gif_frame_count(path).unwrap_or(1) } else { 1 };
+            let frames = match fmt {
+                image::ImageFormat::Gif => gif_frame_count(path),
+                image::ImageFormat::Png => png_frame_count(path),
+                _ => None,
+            }
+            .unwrap_or(1);
             return Some((w, h, frames));
         }
     }
     let a = load(path, MAX_LOAD_FRAMES).ok()?;
     Some((a.width, a.height, a.frames.len() as u32))
+}
+
+fn png_frame_count(path: &Path) -> Option<u32> {
+    let f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    Some(png::Decoder::new(f).read_info().ok()?.info().animation_control()?.num_frames)
 }
 
 fn gif_frame_count(path: &Path) -> Option<u32> {

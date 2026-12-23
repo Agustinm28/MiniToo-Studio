@@ -47,6 +47,11 @@ pub struct Gallery {
     dirty: bool,
 }
 
+/// The id of a file with this content.
+pub fn hash(bytes: &[u8]) -> String {
+    sha1_smol::Sha1::from(bytes).digest().to_string()[..20].to_string()
+}
+
 /// 20 hex characters of the SHA-1 of the content.
 pub fn hash_file(path: &Path) -> Option<String> {
     use std::io::Read;
@@ -108,6 +113,9 @@ pub fn render_file(path: &Path, settings: Option<ItemSettings>) -> Option<Frame>
         None => media::render(src, media::default_crop(a.width, a.height), Fit::Crop, media::auto_pixel_art(a.width, a.height)),
     })
 }
+
+/// `source` of what was drawn here.
+const DESIGN: &str = "design";
 
 impl Gallery {
     pub fn default_dir() -> PathBuf {
@@ -295,6 +303,23 @@ impl Gallery {
         );
         self.dirty = true;
         Some(id)
+    }
+
+    /// Adds a drawing. It takes the place of `replaces` when that is a drawing of the same name;
+    /// then the second value tells it.
+    pub fn add_design(&mut self, path: &Path, replaces: Option<&str>) -> Option<(String, bool)> {
+        let known = self.items.len();
+        let id = self.add(path, None)?;
+        if self.items.len() > known {
+            self.items[0].source = DESIGN.into();
+        }
+        let new = self.entry(&id)?.clone();
+        let old = replaces.filter(|r| *r != id).and_then(|r| self.entry(r)).filter(|e| e.source == DESIGN && e.name == new.name).cloned();
+        if let Some(e) = &old {
+            self.set_favorite(&id, e.favorite || new.favorite);
+            self.remove(&e.id);
+        }
+        Some((id, old.is_some()))
     }
 
     /// Stores the settings; a new thumbnail is written on the next flush when they changed
@@ -506,6 +531,33 @@ impl Gallery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drawing_replaces_only_itself() {
+        let root = std::env::temp_dir().join(format!("minitoo-designs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut g = Gallery::open(root.join("gallery"));
+        let file = |name: &str, c: u8| {
+            let p = root.join(name);
+            image::RgbImage::from_pixel(4, 4, image::Rgb([c; 3])).save(&p).unwrap();
+            p
+        };
+        let photo = g.add(&file("a.png", 1), None).unwrap();
+        let (a, replaced) = g.add_design(&file("a.png", 2), Some(&photo)).unwrap();
+        assert!(!replaced && a == hash(&std::fs::read(root.join("a.png")).unwrap()));
+        g.set_favorite(&a, true);
+        let (b, replaced) = g.add_design(&file("a.png", 3), Some(&a)).unwrap();
+        assert!(replaced && g.entry(&a).is_none() && g.entry(&b).unwrap().favorite);
+        assert!(!g.add_design(&file("other.png", 4), Some(&b)).unwrap().1);
+        assert_eq!(g.items().len(), 3);
+        let mut d = crate::design::Design::new("d".into());
+        d.add_frame(true);
+        std::fs::write(root.join("d.png"), d.png().unwrap()).unwrap();
+        let (id, _) = g.add_design(&root.join("d.png"), None).unwrap();
+        assert_eq!((g.entry(&id).unwrap().frames, g.entry(&b).unwrap().frames), (2, 1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn index_roundtrip_dedupe_and_remove() {

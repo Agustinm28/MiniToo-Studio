@@ -936,6 +936,9 @@ pub enum Command {
     CommunityFit(Fit),
     /// a work to the gallery and, with `true`, to the speaker
     CommunityGet(i64, bool),
+    /// A drawing to the gallery, in place of the one it was when it keeps the name; and to the
+    /// speaker.
+    DesignSave { png: std::sync::Arc<[u8]>, name: String, replaces: Option<String>, send: bool },
 
     // ---- screen
     /// open the portal dialog (forget the remembered source)
