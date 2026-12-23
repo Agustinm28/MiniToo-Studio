@@ -17,6 +17,7 @@ pub mod claudestats;
 pub mod clock;
 pub mod forecast;
 pub mod github;
+pub mod lyrics;
 pub mod nowplaying;
 pub mod pomodoro;
 #[cfg(windows)]
@@ -271,6 +272,17 @@ pub struct NowPlayingView {
     pub artist: String,
     pub title: String,
     pub playing: bool,
+    /// the turning record
+    pub anim: Anim,
+    pub lyrics: Option<LyricsView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LyricsView {
+    /// the user agreed to ask lrclib.net
+    pub on: bool,
+    /// ms ahead of the player
+    pub lead: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -391,6 +403,7 @@ pub enum ModeCommand {
     ClockSearch(String),
     ClockPickCity(City),
     ClockClearCity,
+    Lyrics(LyricsView),
     PlayPause,
     Next,
     Previous,
@@ -454,6 +467,8 @@ impl ModeHost {
             Box::<forecast::Forecast>::default(),
             Box::new(sysmon::SystemMonitor::new()),
             Box::new(nowplaying::NowPlaying::new()),
+            Box::new(nowplaying::NowPlaying::vinyl()),
+            Box::new(nowplaying::NowPlaying::lyrics()),
             Box::<window::Window>::default(),
             Box::<blocks::Blocks>::default(),
             Box::<aquarium::Aquarium>::default(),

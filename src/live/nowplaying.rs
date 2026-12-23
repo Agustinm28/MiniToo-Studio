@@ -3,8 +3,12 @@
 //! Polls the session bus once a second (async, never on the controller loop). While a track
 //! plays, the device gets a whole minute of progress at once ("minute ahead"); a new batch goes
 //! out on a new track, pause, seek, or when that minute runs out.
+//!
+//! The same player is also behind «Vinyl» (`vinyl`), a turning record the speaker repeats, and
+//! «Lyrics» (`lyrics`), half a minute ahead.
 
-use super::{LiveMode, ModeCommand, ModeCx, ModeMsg, ModeView, NowPlayingView};
+use super::{LiveMode, LyricsView, ModeCommand, ModeCx, ModeMsg, ModeView, NowPlayingView, lyrics};
+use crate::api::Anim;
 use crate::canvas::{r, Align, Canvas};
 use crate::color::Color;
 use crate::fonts::FontSpec;
@@ -149,6 +153,12 @@ fn prepare_art(img: image::DynamicImage) -> image::RgbaImage {
 
 /// Blurred cover over the whole screen, darkened, plus the cover itself in a rounded square.
 pub fn art_layer(art: &image::RgbaImage) -> Canvas {
+    let mut layer = blurred(art);
+    layer.draw_canvas_rounded(&Canvas::from_image(&square(art, 62)), r(8.0, 8.0, 62.0, 62.0), 5.0);
+    layer
+}
+
+fn blurred(art: &image::RgbaImage) -> Canvas {
     use image::imageops::{resize, FilterType};
     let mut layer = Canvas::device();
     let (w, h) = (art.width().max(1), art.height().max(1));
@@ -157,17 +167,115 @@ pub fn art_layer(art: &image::RgbaImage) -> Canvas {
     let blurred = resize(&small, 160, 128, FilterType::Triangle);
     layer.draw_canvas(&Canvas::from_image(&blurred), 0.0, 0.0, 1.0);
     layer.fill_rect(0.0, 0.0, 160.0, 128.0, Color::rgba(0, 0, 0, 150));
-    // the cover, cropped to a square
+    layer
+}
+
+/// The cover, cropped to a square.
+fn square(art: &image::RgbaImage, size: u32) -> image::RgbaImage {
+    let (w, h) = (art.width().max(1), art.height().max(1));
     let side = w.min(h);
     let square = image::imageops::crop_imm(art, (w - side) / 2, (h - side) / 2, side, side).to_image();
-    let cover = resize(&square, 62, 62, FilterType::CatmullRom);
-    layer.draw_canvas_rounded(&Canvas::from_image(&cover), r(8.0, 8.0, 62.0, 62.0), 5.0);
-    layer
+    image::imageops::resize(&square, size, size, image::imageops::FilterType::CatmullRom)
+}
+
+/// One turn of a record with the cover as its label, or it standing with the arm away.
+fn record(title: &str, artist: &str, art: Option<&image::RgbaImage>, playing: bool) -> Vec<Frame> {
+    use std::f32::consts::TAU;
+    const LABEL: f32 = 23.0;
+    const EDGE: f32 = 50.0;
+    let (cx, cy) = (60.0f32, 54.0f32);
+    let cover = art.map(|a| square(a, LABEL as u32 * 2));
+    let mut back = Canvas::device();
+    back.vgradient(0.0, 0.0, 160.0, 128.0, Color::hex(0x6c4428), Color::hex(0x442818));
+    for y in [17.0, 46.0, 75.0, 99.0] {
+        back.fill_rect(0.0, y, 160.0, 1.0, Color::hex(0x3c2414).with_alpha(120));
+    }
+    back.fill_circle(cx + 2.0, cy + 3.0, EDGE + 1.0, Color::BLACK.with_alpha(110));
+    let font = FontSpec::bold(11.0);
+    let line = if artist.is_empty() { title.to_string() } else { format!("{title} · {artist}") };
+    back.fill_rect(0.0, 109.0, 160.0, 19.0, Color::BLACK.with_alpha(110));
+    back.text(r(5.0, 110.0, 150.0, 17.0), Align::CENTER, &Canvas::elide(&line, font, 150.0), font, Color::WHITE);
+    (0..if playing { TURN } else { 1 })
+        .map(|k| {
+            let turned = TAU * k as f32 / TURN as f32;
+            let mut c = Canvas::device();
+            c.draw_canvas(&back, 0.0, 0.0, 1.0);
+            for y in 0..108 {
+                for x in 0..112 {
+                    let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+                    let (far, angle) = (dx.hypot(dy), dy.atan2(dx));
+                    if far > EDGE {
+                        continue;
+                    }
+                    let own = angle - turned;
+                    let color = if far < 1.8 {
+                        Color::hex(0xc8c8c8)
+                    } else if far < LABEL {
+                        let at = |v: f32| (v + LABEL).clamp(0.0, LABEL * 2.0 - 1.0) as u32;
+                        match &cover {
+                            Some(i) => {
+                                let p = i.get_pixel(at(far * own.cos()), at(far * own.sin()));
+                                Color::rgb(p[0] & 0xf8, p[1] & 0xf8, p[2] & 0xf8)
+                            }
+                            None if (own.sin() * far).abs() < 3.0 => Color::hex(0xffe0b0),
+                            None => Color::ACCENT,
+                        }
+                    } else {
+                        // grooves, with light from the lamp that stays where it is
+                        let groove = if far as i32 % 3 == 0 || far > EDGE - 2.0 { 30.0 } else { 18.0 };
+                        let shine = (2.0 * (angle - 0.9)).cos().max(0.0).powi(6) * 60.0 + (own.cos() * 3.0).round() * 2.0;
+                        let v = (groove + shine).clamp(8.0, 120.0) as u8 & 0xfc;
+                        Color::rgb(v, v, v + 4)
+                    };
+                    c.set_pixel(x, y, color);
+                }
+            }
+            // the arm: on the record, or on its rest
+            let (bend, tip) = if playing { ((132.0, 62.0), (97.0, 78.0)) } else { ((138.0, 62.0), (134.0, 96.0)) };
+            c.fill_circle(136.0, 18.0, 12.0, Color::hex(0x241810));
+            c.polyline(&[(137.0, 8.0), (136.0, 18.0), bend, tip], 3.0, Color::hex(0xd8d8e0));
+            c.fill_circle(136.0, 18.0, 6.0, Color::hex(0x9898a8));
+            c.fill_round_rect(133.0, 2.0, 8.0, 8.0, 2.0, Color::hex(0x606070));
+            c.line(tip.0 + (bend.0 - tip.0) * 0.2, tip.1 + (bend.1 - tip.1) * 0.2, tip.0, tip.1, 6.0, Color::hex(0x303038));
+            c.to_frame()
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------- the mode
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Look {
+    #[default]
+    Card,
+    Vinyl,
+    Lyrics,
+}
+
+/// A turn of the record: 33⅓ a minute.
+const TURN: usize = 30;
+const TURN_STEP: u32 = 60;
+/// Lyrics go out this many seconds ahead, in steps of half a second.
+const WORDS_AHEAD: usize = 30;
+/// ms the words are ahead of the player, for the way to the speaker
+const LEAD: i64 = 1000;
+pub const MAX_LEAD: i64 = 5000;
+
+#[derive(Default)]
+struct Words {
+    v: LyricsView,
+    /// the track they are of
+    track: String,
+    lines: lyrics::Lines,
+    /// why there are none
+    note: String,
+}
+
 enum NpMsg {
+    Words {
+        track: String,
+        result: Result<Option<lyrics::Lines>, String>,
+    },
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     Polled {
         #[cfg(target_os = "linux")]
@@ -181,6 +289,11 @@ enum NpMsg {
 }
 
 pub struct NowPlaying {
+    look: Look,
+    /// of the vinyl
+    anim: Anim,
+    anim_key: String,
+    words: Words,
     p: PlayerInfo,
     art: Option<Arc<image::RgbaImage>>,
     /// changes with every loaded picture (0 = none), like `QImage::cacheKey`
@@ -212,6 +325,10 @@ impl Default for NowPlaying {
 impl NowPlaying {
     pub fn new() -> Self {
         NowPlaying {
+            look: Look::Card,
+            anim: Anim::default(),
+            anim_key: String::new(),
+            words: Words::default(),
             p: PlayerInfo::default(),
             art: None,
             art_key: 0,
@@ -229,6 +346,14 @@ impl NowPlaying {
             #[cfg(target_os = "linux")]
             conn: None,
         }
+    }
+
+    pub fn vinyl() -> Self {
+        NowPlaying { look: Look::Vinyl, ..Self::new() }
+    }
+
+    pub fn lyrics() -> Self {
+        NowPlaying { look: Look::Lyrics, ..Self::new() }
     }
 
     fn playing(&self) -> bool {
@@ -303,8 +428,25 @@ impl NowPlaying {
                 }
             }
         }
+        self.load_words(cx);
         cx.set_status(self.status_text());
         self.render(cx);
+    }
+
+    /// Asks for the words of a new track, if the user agreed.
+    fn load_words(&mut self, cx: &mut ModeCx) {
+        let track = format!("{}|{}|{}", self.p.artist, self.p.title, self.p.length);
+        if self.look != Look::Lyrics || !self.words.v.on || self.p.title.is_empty() || track == self.words.track {
+            return;
+        }
+        self.words.track = track.clone();
+        self.words.lines.clear();
+        self.words.note = tr!("lyrics.searching").into();
+        let (http, p) = (cx.http().clone(), self.p.clone());
+        cx.spawn(async move {
+            let result = lyrics::fetch(&http, &p).await;
+            Box::new(NpMsg::Words { track, result }) as ModeMsg
+        });
     }
 
     fn load_art(&mut self, cx: &mut ModeCx, url: String) {
@@ -349,6 +491,50 @@ impl NowPlaying {
                 Box::new(NpMsg::Art { url, image }) as ModeMsg
             });
         }
+    }
+
+    /// The words at a position (µs).
+    fn words_at(&mut self, position: i64) -> Frame {
+        if self.p.title.is_empty() {
+            return self.render_at(position);
+        }
+        let mut c = Canvas::device();
+        c.vgradient(0.0, 0.0, 160.0, 128.0, Color::hex(0x2a1848), Color::hex(0x0c1830));
+        if let Some(art) = &self.art {
+            if self.art_cache.as_ref().is_none_or(|(k, _)| *k != self.art_key) {
+                self.art_cache = Some((self.art_key, blurred(art)));
+            }
+            if let Some((_, back)) = &self.art_cache {
+                c.draw_canvas(back, 0.0, 0.0, 1.0);
+            }
+            c.fill_rect(0.0, 0.0, 160.0, 128.0, Color::rgba(0, 0, 0, 60));
+        }
+        let (small, pale) = (FontSpec::sans(10.0), Color::rgb(190, 190, 210));
+        c.text(r(5.0, 4.0, 150.0, 14.0), Align::CENTER, &Canvas::elide(&self.track(), small, 150.0), small, pale);
+        let (now, next) = lyrics::at(&self.words.lines, position);
+        let note = if !self.words.v.on { tr!("lyrics.off") } else { self.words.note.as_str() };
+        let now = if self.words.lines.is_empty() { note } else if now.is_empty() { "♪" } else { now };
+        // as large as fits
+        let sizes = if self.words.lines.is_empty() { [12.0, 11.0, 10.0] } else { [18.0, 15.0, 12.0] };
+        let fits = |px: &f32| Canvas::wrap(now, FontSpec::bold(*px), 150.0, 9).len() as f32 * FontSpec::bold(*px).height() <= 72.0;
+        let px = sizes.into_iter().find(fits).unwrap_or(sizes[2]);
+        c.text_wrapped(r(5.0, 20.0, 150.0, 74.0), Align::CENTER, now, FontSpec::bold(px), Color::WHITE, (72.0 / FontSpec::bold(px).height()) as usize, 0.0);
+        c.text(r(5.0, 98.0, 150.0, 14.0), Align::CENTER, &Canvas::elide(next, small, 150.0), small, pale);
+        if self.p.length > 0 {
+            c.bar(8.0, 118.0, 144.0, 3.0, (position as f64 / self.p.length as f64).min(1.0) as f32, Color::ACCENT, Some(Color::rgb(70, 70, 90)));
+        }
+        c.to_frame()
+    }
+
+    /// Draws the record again if it is another one.
+    fn turn(&mut self) {
+        let key = format!("{}|{}|{}|{}", self.p.title, self.p.artist, self.art_key, self.playing());
+        if key == self.anim_key && !self.anim.frames.is_empty() {
+            return;
+        }
+        self.anim_key = key;
+        let frames = if self.p.title.is_empty() { vec![self.render_at(0)] } else { record(&self.p.title, &self.p.artist, self.art.as_deref(), self.playing()) };
+        self.anim = Anim { frames: Arc::new(frames), speed: TURN_STEP, revision: self.anim.revision + 1 };
     }
 
     /// The frame for a track position (µs).
@@ -417,7 +603,9 @@ impl NowPlaying {
     fn device_key_now(&self) -> String {
         let p = &self.p;
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.words.v.lead,
+            if self.words.lines.is_empty() { &self.words.note } else { "+" },
             p.service,
             p.title,
             p.artist,
@@ -425,7 +613,7 @@ impl NowPlaying {
             p.status,
             self.art_key,
             p.length,
-            self.moving()
+            self.look != Look::Vinyl && self.moving()
         )
     }
 
@@ -440,27 +628,57 @@ impl NowPlaying {
 
     /// Frames the device would get (`device_frames` without a running mode).
     pub fn frames_ahead(&mut self) -> Vec<Frame> {
-        let count = device_frame_count(self.moving(), self.p.length, self.p.position);
+        if self.look == Look::Vinyl {
+            self.turn();
+            return self.anim.frames.to_vec();
+        }
+        let mut count = device_frame_count(self.moving(), self.p.length, self.p.position);
+        if self.look == Look::Lyrics {
+            count = count.min(WORDS_AHEAD);
+        }
         self.device_position = self.p.position;
         self.device_clock = Some(Instant::now());
         self.device_seconds = count as i64;
         let pos = self.p.position;
+        if self.look == Look::Lyrics && self.moving() {
+            let first = pos + self.words.v.lead as i64 * 1000;
+            return (0..count as i64 * 2).map(|i| self.words_at(first + i * 500_000)).collect();
+        }
+        if self.look == Look::Lyrics {
+            return vec![self.words_at(pos)];
+        }
         (0..count).map(|i| self.render_at(pos + i as i64 * 1_000_000)).collect()
     }
 }
 
 impl LiveMode for NowPlaying {
     fn id(&self) -> &'static str {
-        "nowplaying"
+        match self.look {
+            Look::Card => "nowplaying",
+            Look::Vinyl => "vinyl",
+            Look::Lyrics => "lyrics",
+        }
     }
     fn title(&self) -> &'static str {
-        tr!("nowplaying.title")
+        match self.look {
+            Look::Card => tr!("nowplaying.title"),
+            Look::Vinyl => tr!("vinyl.title"),
+            Look::Lyrics => tr!("lyrics.title"),
+        }
     }
     fn subtitle(&self) -> &'static str {
-        tr!("nowplaying.subtitle")
+        match self.look {
+            Look::Card => tr!("nowplaying.subtitle"),
+            Look::Vinyl => tr!("vinyl.subtitle"),
+            Look::Lyrics => tr!("lyrics.subtitle"),
+        }
     }
     fn icon(&self) -> &'static str {
-        "music"
+        match self.look {
+            Look::Card => "music",
+            Look::Vinyl => "disc",
+            Look::Lyrics => "text",
+        }
     }
     fn owns_device_signal(&self) -> bool {
         true
@@ -470,6 +688,10 @@ impl LiveMode for NowPlaying {
         self.polling = false;
         self.poll_again = false;
         self.device_key.clear();
+        self.words.v = LyricsView { on: cx.settings.bool("lyrics/on", false), lead: cx.settings.int_in("lyrics/lead", LEAD, 0, MAX_LEAD) as u32 };
+        if self.words.lines.is_empty() {
+            self.words.track.clear(); // a search cut short, or one more try
+        }
         if self.art.is_none() {
             // a load cut short by the last stop: load it again with the next poll
             self.p.art_url.clear();
@@ -493,13 +715,23 @@ impl LiveMode for NowPlaying {
     }
 
     fn render(&mut self, cx: &mut ModeCx) {
-        let frame = self.render_at(self.p.position);
+        let frame = match self.look {
+            Look::Card => self.render_at(self.p.position),
+            Look::Lyrics => self.words_at(self.p.position),
+            Look::Vinyl => {
+                self.turn();
+                self.anim.frames[0].clone()
+            }
+        };
         cx.publish(frame);
         if self.art_pending.is_some_and(|t| t.elapsed() < ART_WAIT) {
             return; // the cover comes in a moment: one batch instead of two
         }
         let key = self.device_key_now();
         let elapsed_ms = self.device_clock.map(|t| t.elapsed().as_millis() as i64).unwrap_or(0);
+        if self.look == Look::Vinyl && key == self.device_key {
+            return; // the speaker turns it by itself
+        }
         if should_send(
             key != self.device_key,
             self.moving(),
@@ -530,6 +762,17 @@ impl LiveMode for NowPlaying {
     fn on_message(&mut self, cx: &mut ModeCx, msg: ModeMsg) {
         let Ok(msg) = msg.downcast::<NpMsg>() else { return };
         match *msg {
+            NpMsg::Words { track, result } => {
+                if track != self.words.track {
+                    return; // of the track before
+                }
+                (self.words.lines, self.words.note) = match result {
+                    Ok(Some(lines)) => (lines, String::new()),
+                    Ok(None) => (Vec::new(), tr!("lyrics.none").into()),
+                    Err(e) => (Vec::new(), tr!("lyrics.failed", error = e)),
+                };
+                self.render(cx);
+            }
             #[allow(unused_variables)]
             NpMsg::Polled {
                 #[cfg(target_os = "linux")]
@@ -573,7 +816,13 @@ impl LiveMode for NowPlaying {
     }
 
     fn device_frames(&mut self, _cx: &mut ModeCx) -> Option<(Vec<Frame>, u32)> {
-        Some((self.frames_ahead(), 1000))
+        let frames = self.frames_ahead();
+        let step = match self.look {
+            Look::Vinyl => TURN_STEP,
+            Look::Lyrics if self.moving() => 500,
+            _ => 1000,
+        };
+        Some((frames, step))
     }
 
     fn command(&mut self, cx: &mut ModeCx, cmd: ModeCommand) {
@@ -581,6 +830,16 @@ impl LiveMode for NowPlaying {
             ModeCommand::PlayPause => "PlayPause",
             ModeCommand::Next => "Next",
             ModeCommand::Previous => "Previous",
+            ModeCommand::Lyrics(v) => {
+                cx.settings.set_bool("lyrics/on", v.on);
+                cx.settings.set_int("lyrics/lead", v.lead as i64);
+                if v.on != self.words.v.on {
+                    self.words = Words::default();
+                }
+                self.words.v = v;
+                self.load_words(cx);
+                return self.render(cx);
+            }
             _ => return,
         };
         if self.p.service.is_empty() {
@@ -614,6 +873,8 @@ impl LiveMode for NowPlaying {
             artist: self.p.artist.clone(),
             title: self.p.title.clone(),
             playing: self.playing(),
+            anim: self.anim.clone(),
+            lyrics: (self.look == Look::Lyrics).then(|| self.words.v.clone()),
         })
     }
 }
@@ -876,6 +1137,51 @@ mod tests {
         );
         assert_eq!(file_url_path("file:///x/100%"), Some(std::path::PathBuf::from("/x/100%")));
         assert_eq!(file_url_path("https://x/y.jpg"), None);
+    }
+
+    fn song() -> PlayerInfo {
+        PlayerInfo { service: "x".into(), title: "A song of the sea".into(), artist: "Somebody".into(), length: 200_000_000, position: 50_000_000, status: "Playing".into(), ..Default::default() }
+    }
+
+    fn cover() -> image::RgbaImage {
+        image::RgbaImage::from_fn(200, 200, |x, y| image::Rgba([(x * 7 % 256) as u8, (y * 5 % 256) as u8, ((x * y) % 256) as u8, 255]))
+    }
+
+    #[test]
+    fn a_record_and_its_words() {
+        let mut v = NowPlaying::vinyl();
+        v.set_state(song(), Some(cover()), true);
+        let f = v.frames_ahead();
+        assert_eq!(crate::protocol::encode_media(&f, TURN_STEP, 9, crate::protocol::ColorDepth::Full).frames, TURN);
+        v.set_state(PlayerInfo { status: "Paused".into(), ..song() }, None, true);
+        assert_eq!(v.frames_ahead().len(), 1);
+
+        let mut l = NowPlaying::lyrics();
+        l.set_state(song(), None, true);
+        l.words = Words { v: LyricsView { on: true, lead: 1000 }, lines: lyrics::parse("[00:52.00]first\n[00:55.00]second"), ..Default::default() };
+        let f = l.frames_ahead();
+        assert_eq!(f.len(), WORDS_AHEAD * 2);
+        // from 51 s on, half a second each; the bar at the bottom moves, the words do not
+        let words = |i: usize| f[i].rgb()[20 * 480..112 * 480].to_vec();
+        assert!(words(0) == words(1) && words(1) != words(2) && words(2) == words(7) && words(7) != words(8));
+    }
+
+    /// `MINITOO_OUT=<folder> cargo test pictures_of -- --ignored`
+    #[test]
+    #[ignore]
+    fn pictures_of_the_music() {
+        let dir = std::path::PathBuf::from(std::env::var("MINITOO_OUT").unwrap());
+        let mut v = NowPlaying::vinyl();
+        for (name, art, status) in [("cover", Some(cover()), "Playing"), ("plain", None, "Playing"), ("paused", None, "Paused")] {
+            v.set_state(PlayerInfo { status: status.into(), ..song() }, art, true);
+            let f = v.frames_ahead();
+            f[f.len() / 7].to_image().save(dir.join(format!("vinyl_{name}.png"))).unwrap();
+        }
+        let mut l = NowPlaying::lyrics();
+        l.set_state(song(), Some(cover()), true);
+        l.words_at(0).to_image().save(dir.join("lyrics_off.png")).unwrap();
+        l.words = Words { v: LyricsView { on: true, lead: 1000 }, lines: lyrics::parse("[00:01.00]The waves come in and the lights go out\n[00:55.00]And nobody knows the way"), ..Default::default() };
+        l.words_at(2_000_000).to_image().save(dir.join("lyrics.png")).unwrap();
     }
 
     #[test]

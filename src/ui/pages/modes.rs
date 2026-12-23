@@ -3,7 +3,7 @@
 
 use super::{area, city};
 use crate::api::{Builtin, GAME_KEYS, SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
-use crate::live::{STUDIO, AtmosphereView, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
+use crate::live::{STUDIO, AtmosphereView, ClaudeStatsView, ClockView, GithubView, LyricsView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, nowplaying, tools};
 use crate::ui::Cx;
 use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::{self, PixStyle};
@@ -62,6 +62,8 @@ pub fn icon_of(id: &str) -> &'static str {
         "window" => "window",
         "blocks" => "blocks",
         "aquarium" => "fish",
+        "vinyl" => "disc",
+        "lyrics" => "text",
         "sysmon" => "sysmon",
         "nowplaying" => "music",
         "pomodoro" => "timer",
@@ -308,7 +310,7 @@ fn mode_card(ui: &mut Ui, cx: &mut Cx, m: &ModeInfo) {
             let (rect, _) = ui.allocate_exact_size(vec2(if two_cols { fs.x } else { width }, fs.y), Sense::hover());
             let glass = w::paint_screen_frame(ui.painter(), pos2(rect.center().x - fs.x / 2.0, rect.top()), factor, on_device, false);
             let playing = match &m.view {
-                ModeView::Atmosphere(AtmosphereView { anim, .. }) | ModeView::Loop(anim) => textures::anim_frame(ui.ctx(), anim).map(|(_, f)| f),
+                ModeView::Atmosphere(AtmosphereView { anim, .. }) | ModeView::NowPlaying(NowPlayingView { anim, .. }) | ModeView::Loop(anim) => textures::anim_frame(ui.ctx(), anim).map(|(_, f)| f),
                 _ => None,
             };
             if let Some(f) = playing.or(m.frame.as_ref()) {
@@ -393,7 +395,7 @@ fn clock_settings(ui: &mut Ui, cx: &mut Cx, v: &ClockView) {
     }
 }
 
-fn player_settings(ui: &mut Ui, cx: &mut Cx, v: &NowPlayingView) {
+fn player_settings(ui: &mut Ui, cx: &mut Cx, id: &str, v: &NowPlayingView) {
     let p = pal();
     if !v.available || v.player.is_empty() {
         w::hint(ui, tr!("modes.player.none"));
@@ -410,16 +412,31 @@ fn player_settings(ui: &mut Ui, cx: &mut Cx, v: &NowPlayingView) {
     let on = v.available && !v.player.is_empty();
     w::row(ui, 33.0, 8.0, |ui| {
         if Key::icon_only("prev").enabled(on).show(ui).clicked() {
-            send_mode(cx, "nowplaying", ModeCommand::Previous);
+            send_mode(cx, id, ModeCommand::Previous);
         }
         let k = Key::new(if v.playing { tr!("modes.player.pause") } else { tr!("modes.player.play") }).icon(if v.playing { "pause" } else { "play" }).accent(true).enabled(on);
         if k.show(ui).clicked() {
-            send_mode(cx, "nowplaying", ModeCommand::PlayPause);
+            send_mode(cx, id, ModeCommand::PlayPause);
         }
         if Key::icon_only("next").enabled(on).show(ui).clicked() {
-            send_mode(cx, "nowplaying", ModeCommand::Next);
+            send_mode(cx, id, ModeCommand::Next);
         }
     });
+    let Some(l) = &v.lyrics else { return };
+    if w::checkbox(ui, l.on, tr!("modes.lyrics.on"), true).clicked() {
+        send_mode(cx, id, ModeCommand::Lyrics(LyricsView { on: !l.on, ..l.clone() }));
+    }
+    w::hint_small(ui, tr!("modes.lyrics.hint"), 11.0);
+    if l.on {
+        w::row(ui, 33.0, 10.0, |ui| {
+            w::text(ui, tr!("modes.lyrics.lead"), w::font(13.0), p.text);
+            let fmt = |v: i64| tr!("modes.lyrics.lead_value", v = format!("{:.1}", v as f32 / 10.0));
+            if let Some(n) = Spin::new("lyrics-lead", l.lead as i64 / 100, 0, nowplaying::MAX_LEAD / 100).fmt(&fmt).show(ui) {
+                send_mode(cx, id, ModeCommand::Lyrics(LyricsView { lead: n as u32 * 100, ..l.clone() }));
+            }
+        });
+        w::hint_small(ui, tr!("modes.lyrics.lead_hint"), 11.0);
+    }
 }
 
 fn label_col(ui: &mut Ui, text: &str, width: f32) {
@@ -1023,7 +1040,7 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
                 }
                 w::hint_small(ui, tr!("modes.atmosphere.hint"), 11.0);
             }
-            (ModeView::NowPlaying(v), _) => player_settings(ui, cx, v),
+            (ModeView::NowPlaying(v), id) => player_settings(ui, cx, id, v),
             (ModeView::Loop(_), "aquarium") => {
                 w::hint(ui, tr!("modes.aquarium.hint"));
             }
