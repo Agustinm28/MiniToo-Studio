@@ -1286,6 +1286,7 @@ minitoo-studio --export-faces DIR   (скрыто) GIF и лист всех сц
 | `notify/ignore` | [] | игнор приложений |
 | `clock/city`, `clock/region`, `clock/lat`, `clock/lon` | — | город погоды |
 | `clock/style` | 1 | 0 небо, 1 неон, 2 пиксели |
+| `clock/native` | true | часы рисует сама колонка (без погоды) |
 | `pomodoro/work`, `pomodoro/break`, `pomodoro/long` | 25, 5, 15 | минуты |
 | `github/repos` | [] | до 4 `owner/repo` |
 | `github/token` | — | токен (хранится открыто) |

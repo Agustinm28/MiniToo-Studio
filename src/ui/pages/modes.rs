@@ -340,7 +340,13 @@ fn clock_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, v: &ClockView) {
     if let Some(i) = picked {
         send_mode(cx, "clock", ModeCommand::ClockStyle(i as i64));
     }
-    city_settings(ui, cx, st, v);
+    if w::checkbox(ui, v.native, tr!("modes.clock.native"), true).clicked() {
+        send_mode(cx, "clock", ModeCommand::ClockNative(!v.native));
+    }
+    w::hint_small(ui, tr!("modes.clock.native_hint"), 11.0);
+    if !v.native {
+        city_settings(ui, cx, st, v);
+    }
 }
 
 /// The city of the weather, kept by the clock for all modes.

@@ -219,7 +219,7 @@ pub trait LiveMode: Send {
         None
     }
 
-    /// The same screen for the speaker to run by itself while the app is closed.
+    /// The same screen for the speaker to run by itself.
     fn speaker_clock(&self) -> Option<crate::protocol::SpeakerClock> {
         None
     }
@@ -246,6 +246,8 @@ pub struct City {
 pub struct ClockView {
     /// 0 «Небо», 1 «Неон», 2 «Пиксели»
     pub style: i64,
+    /// the speaker draws it by itself, without weather
+    pub native: bool,
     pub city: Option<City>,
     pub results: Vec<City>,
     pub searching: bool,
@@ -374,6 +376,7 @@ pub enum ModeView {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModeCommand {
     ClockStyle(i64),
+    ClockNative(bool),
     ClockSearch(String),
     ClockPickCity(City),
     ClockClearCity,

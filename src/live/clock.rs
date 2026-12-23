@@ -9,7 +9,7 @@ use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::i18n::tr;
 use crate::settings::Settings;
 use crate::protocol::{clock_field as field, ClockPicture, SpeakerClock};
-use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Timelike};
 use std::time::Duration;
 use tiny_skia::PathBuilder;
 
@@ -38,6 +38,8 @@ enum Msg {
 pub struct Clock {
     loaded: bool,
     style: i64,
+    /// the speaker runs the clock by itself; it knows no weather
+    native: bool,
     city: Option<City>,
     weather: Option<Weather>,
     results: Vec<City>,
@@ -60,6 +62,7 @@ impl Clock {
         Clock {
             loaded: false,
             style: 1,
+            native: false,
             city: None,
             weather: None,
             results: Vec::new(),
@@ -79,6 +82,7 @@ impl Clock {
         self.loaded = true;
         let s = &*cx.settings;
         self.style = s.int("clock/style", 1).clamp(0, 2);
+        self.native = s.bool("clock/native", true);
         self.city = saved_city(s);
     }
 
@@ -117,12 +121,22 @@ impl Clock {
         )
     }
 
+    /// Once the speaker has our clock it runs by itself: only a new look matters, and the time once
+    /// a day or when the time zone changes.
+    fn native_key(&self, now: &DateTime<Local>) -> String {
+        format!("own {} {} {} {}", now.format("%Y%m%d%z"), self.style, crate::i18n::twelve_hours(), crate::i18n::current().code)
+    }
+
     fn schedule_tick(&self, cx: &mut ModeCx) {
         let ms = cx.now().timestamp_subsec_millis().min(999) as u64;
         cx.timer(Duration::from_millis(1000 - ms + 5), TICK);
     }
 
     fn fetch_weather(&mut self, cx: &mut ModeCx) {
+        if self.native {
+            cx.set_status("");
+            return;
+        }
         let Some(city) = self.city.clone() else {
             cx.set_status(tr!("clock.status.no_city"));
             return;
@@ -383,9 +397,10 @@ impl LiveMode for Clock {
 
     fn render(&mut self, cx: &mut ModeCx) {
         self.ensure_loaded(cx);
-        let now = cx.now().naive_local();
-        cx.publish(self.frame_at(now));
-        let key = self.device_key(now);
+        let now = cx.now();
+        cx.publish(self.frame_at(now.naive_local()));
+        let saved = !cx.settings.string("clock/onSpeaker", "").is_empty();
+        let key = if self.native && saved { self.native_key(&now) } else { self.device_key(now.naive_local()) };
         if key != self.device_key {
             self.device_key = key;
             cx.device_frames_changed();
@@ -455,7 +470,7 @@ impl LiveMode for Clock {
     }
 
     fn speaker_clock(&self) -> Option<SpeakerClock> {
-        Some(self.own_clock(chrono::Local::now().naive_local()))
+        Some(self.own_clock(Local::now().naive_local()))
     }
 
     fn command(&mut self, cx: &mut ModeCx, cmd: ModeCommand) {
@@ -469,6 +484,15 @@ impl LiveMode for Clock {
                     cx.settings.set_int("clock/style", s);
                     self.render(cx);
                 }
+            }
+            ModeCommand::ClockNative(on) => {
+                self.native = on;
+                cx.settings.set_bool("clock/native", on);
+                self.weather = None;
+                self.weather_serial += 1; // a forecast on its way is for the other clock
+                self.fetch_weather(cx);
+                self.render(cx);
+                cx.device_frames_changed();
             }
             ModeCommand::ClockSearch(q) => self.search(cx, &q),
             ModeCommand::ClockPickCity(city) => {
@@ -485,6 +509,7 @@ impl LiveMode for Clock {
     fn view(&self) -> ModeView {
         ModeView::Clock(ClockView {
             style: self.style,
+            native: self.native,
             city: self.city.clone(),
             results: self.results.clone(),
             searching: self.searching,
@@ -1090,5 +1115,16 @@ mod tests {
         let c = Clock::new();
         assert_eq!(c.device_key(at(1, 2, 3)), c.device_key(at(1, 2, 59)));
         assert_ne!(c.device_key(at(1, 2, 3)), c.device_key(at(1, 3, 0)));
+    }
+
+    #[test]
+    fn native_clock_runs_by_itself() {
+        let mut c = Clock::new();
+        let t = |h| at(h, 5, 0).and_local_timezone(Local).unwrap();
+        let key = c.native_key(&t(10));
+        assert_eq!(key, c.native_key(&t(22)));
+        assert_ne!(key, c.native_key(&(t(10) + ChronoDuration::days(1))));
+        c.set_style(2);
+        assert_ne!(key, c.native_key(&t(10)));
     }
 }

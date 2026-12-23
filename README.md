@@ -44,7 +44,7 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
 - 🖥️ **Screen mirroring.** Pick a monitor or a window through the desktop portal and stream an
   area of it at up to 20 fps. The choice is remembered, so the dialog shows up only once.
 - ⏱️ **Live modes** that draw themselves and keep the speaker up to date:
-  clock & weather (Open-Meteo, three faces), a five-day forecast, calm scenes (rain, fire, stars,
+  clock (three faces, run by the speaker itself or with the weather from Open-Meteo), a five-day forecast, calm scenes (rain, fire, stars,
   snow, aurora, sea), system monitor (CPU, GPU, RAM, VRAM, temperatures),
   now playing (cover and track from any MPRIS player), Pomodoro, Claude Code statistics
   (tokens, sessions and plan limits, six looks), GitHub Actions status and an audio spectrum
