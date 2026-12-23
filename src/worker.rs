@@ -365,18 +365,21 @@ impl Loop {
         }
     }
 
-    /// `Ok(false)`: the speaker did not take it. Every file goes out once: asked again and again,
-    /// the speaker hangs.
+    /// `Ok(false)`: the speaker did not take it. A file that did not arrive whole goes out once more,
+    /// slower; asked again and again, the speaker hangs.
     fn send_clock(&mut self, clock: &ClockFiles) -> Result<bool, ()> {
         self.raw.clear();
         if !self.send_command(0x01, clock.config.to_string().as_bytes()) {
             return Err(());
         }
         let mut left: Vec<&(String, Vec<u8>)> = clock.files.iter().collect();
+        let mut again: Option<&str> = None;
+        let mut tried_again = false;
         while !left.is_empty() {
-            // "give me the file <length> <name>"; silence: it already has the rest
-            if !self.wait_for(&[0x04, 0xbd, 0x55, 0x28], 4000)? {
-                return Ok(true);
+            // "give me the file <length> <name>"; silence: it already has the rest. One that was
+            // cut short is asked for again every six seconds.
+            if !self.wait_for(&[0x04, 0xbd, 0x55, 0x28], if again.is_some() { 8000 } else { 4000 })? {
+                return Ok(again.is_none());
             }
             let t = Instant::now();
             while self.raw.first().is_none_or(|n| self.raw.len() <= *n as usize) {
@@ -389,7 +392,8 @@ impl Loop {
             }
             let asked = &self.raw[1..=self.raw[0] as usize];
             let Some(i) = left.iter().position(|(name, _)| name.as_bytes() == asked) else { return Ok(false) };
-            let (name, data) = left.remove(i);
+            let file = left.remove(i);
+            let (name, data) = file;
             if !self.send_command(0xbe, &protocol::file_start(data.len(), name)) {
                 return Err(());
             }
@@ -400,10 +404,17 @@ impl Loop {
                 if !self.send_command(0xbe, p) {
                     return Err(());
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(if again.is_some() { 10 } else { 2 }));
             }
-            if !self.wait_for(&[0x04, 0xbd, 0x55, 0x13, 0x01, 0x05], 5000)? {
+            let whole = self.wait_for(&[0x04, 0xbd, 0x55, 0x13, 0x01, 0x05], 5000)?;
+            if whole {
+                again = None;
+            } else if tried_again {
                 return Ok(false);
+            } else {
+                tried_again = true;
+                again = Some(name);
+                left.push(file);
             }
         }
         Ok(true)
