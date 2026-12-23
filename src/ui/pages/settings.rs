@@ -1,6 +1,6 @@
 //! «Настройки» (§16.12): theme, language and formats, connection, transfer, application.
 
-use super::scroll_page;
+use super::{city, scroll_page};
 use crate::api::{Command, Theme};
 use crate::ui::Cx;
 use crate::ui::theme::pal;
@@ -17,6 +17,9 @@ pub struct State {
     custom_date: bool,
     /// the shortcut being typed
     hotkey: Option<(usize, String)>,
+    city: city::State,
+    /// the advanced options of the connection are unfolded
+    advanced: bool,
 }
 
 fn label_cell(ui: &mut Ui, text: &str, width: f32, height: f32) {
@@ -276,12 +279,16 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             tray_icon_row(ui, cx);
         });
 
-        let labels = [tr!("settings.language"), tr!("settings.time"), tr!("settings.date"), tr!("settings.mac"), tr!("settings.channel"), tr!("settings.keepalive")];
+        let labels = [tr!("settings.language"), tr!("settings.time"), tr!("settings.date"), tr!("settings.mac")];
         let lw = labels.iter().map(|l| w::text_width(ui, l, w::font(13.0))).fold(0.0, f32::max) + 4.0;
         language_group(ui, cx, st, lw);
 
         let s = &cx.snap.settings;
         let d = &cx.snap.device;
+        w::group(ui, tr!("settings.group.city"), |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            city::show(ui, cx, &mut st.city);
+        });
         w::group(ui, tr!("settings.group.device"), |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             grid_row(ui, tr!("settings.mac"), lw, |ui| {
@@ -325,31 +332,33 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
                     }
                 }
             });
-            grid_row(ui, tr!("settings.channel"), lw, |ui| {
-                if let Some(v) = Spin::new("rfcomm", s.channel as i64, 1, 30).show(ui) {
-                    cx.send(Command::SetChannel(v as u8));
-                }
-            });
             grid_row(ui, "", lw, |ui| {
                 if w::checkbox(ui, s.auto_connect, tr!("settings.auto_connect"), true).clicked() {
                     cx.send(Command::SetAutoConnect(!s.auto_connect));
                 }
             });
-            grid_row(ui, tr!("settings.keepalive"), lw, |ui| {
-                spin_hint(ui, cx, Spin::new("keepalive", s.keepalive as i64, 0, 600).step(10), tr!("settings.keepalive.hint"), |v| Command::SetKeepalive(v as u32));
-            });
-        });
-
-        let labels = [tr!("settings.chunk_delay"), tr!("settings.zstd")];
-        let lw = labels.iter().map(|l| w::text_width(ui, l, w::font(13.0))).fold(0.0, f32::max) + 4.0;
-        w::group(ui, tr!("settings.group.transfer"), |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            grid_row(ui, tr!("settings.chunk_delay"), lw, |ui| {
-                spin_hint(ui, cx, Spin::new("chunk-delay", s.chunk_delay as i64, 0, 60), tr!("settings.chunk_delay.hint"), |v| Command::SetChunkDelay(v as u32));
-            });
-            grid_row(ui, tr!("settings.zstd"), lw, |ui| {
-                spin_hint(ui, cx, Spin::new("zstd", s.zstd_level as i64, 1, 22), tr!("settings.zstd.hint"), |v| Command::SetZstdLevel(v as i32));
-            });
+            let icon = if st.advanced { "up" } else { "down" };
+            if Key::new(tr!("settings.advanced")).icon(icon).flat().show(ui).clicked() {
+                st.advanced = !st.advanced;
+            }
+            if st.advanced {
+                let labels = [tr!("settings.channel"), tr!("settings.keepalive"), tr!("settings.chunk_delay"), tr!("settings.zstd")];
+                let lw = labels.iter().map(|l| w::text_width(ui, l, w::font(13.0))).fold(0.0, f32::max) + 4.0;
+                grid_row(ui, tr!("settings.channel"), lw, |ui| {
+                    if let Some(v) = Spin::new("rfcomm", s.channel as i64, 1, 30).show(ui) {
+                        cx.send(Command::SetChannel(v as u8));
+                    }
+                });
+                grid_row(ui, tr!("settings.keepalive"), lw, |ui| {
+                    spin_hint(ui, cx, Spin::new("keepalive", s.keepalive as i64, 0, 600).step(10), tr!("settings.keepalive.hint"), |v| Command::SetKeepalive(v as u32));
+                });
+                grid_row(ui, tr!("settings.chunk_delay"), lw, |ui| {
+                    spin_hint(ui, cx, Spin::new("chunk-delay", s.chunk_delay as i64, 0, 60), tr!("settings.chunk_delay.hint"), |v| Command::SetChunkDelay(v as u32));
+                });
+                grid_row(ui, tr!("settings.zstd"), lw, |ui| {
+                    spin_hint(ui, cx, Spin::new("zstd", s.zstd_level as i64, 1, 22), tr!("settings.zstd.hint"), |v| Command::SetZstdLevel(v as i32));
+                });
+            }
         });
 
         #[cfg(windows)]

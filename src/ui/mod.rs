@@ -63,6 +63,8 @@ pub struct Cx<'a> {
     pub drag_hover: bool,
     /// a page asks to switch the theme (applied locally at once)
     pub theme_request: Option<Theme>,
+    /// a page asks to open another
+    pub go: Option<usize>,
 }
 
 impl Cx<'_> {
@@ -446,14 +448,14 @@ impl eframe::App for StudioApp {
             .show(ui, |ui| {
                 let r = ui.max_rect();
                 ui.painter().rect_filled(egui::Rect::from_min_max(r.min, egui::pos2(r.left() + 1.0, r.bottom())), 0, p.shell_lo);
-                let mut cx = Cx { snap: &snap, core: &self.core, tex: &mut self.tex, debug: self.debug, drag_hover: hovering, theme_request: None };
+                let mut cx = Cx { snap: &snap, core: &self.core, tex: &mut self.tex, debug: self.debug, drag_hover: hovering, theme_request: None, go: None };
                 device_panel::show(ui, &mut cx, &mut self.panel);
             });
 
         let (mut theme_request, mut page) = (None, None);
         egui::CentralPanel::no_frame().frame(egui::Frame::NONE.fill(p.bg)).show(ui, |ui| {
-            let mut cx = Cx { snap: &snap, core: &self.core, tex: &mut self.tex, debug: self.debug, drag_hover: hovering, theme_request: None };
-            page = self.pages.show(ui, &mut cx, self.page);
+            let mut cx = Cx { snap: &snap, core: &self.core, tex: &mut self.tex, debug: self.debug, drag_hover: hovering, theme_request: None, go: None };
+            page = self.pages.show(ui, &mut cx, self.page).or(cx.go);
             theme_request = cx.theme_request;
         });
         if let Some(page) = page {

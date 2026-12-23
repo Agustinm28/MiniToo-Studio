@@ -1,4 +1,4 @@
-//! «Колонка» (§16.11): battery, screen and sound cards, the lock screen,
+//! «Колонка» (§16.11): battery, screen and sound cards, the alarms,
 //! the notification card, what the device reports and (with `--debug`) raw commands.
 
 use super::scroll_page;
@@ -14,8 +14,6 @@ pub struct State {
     card_h: [f32; 2],
     volume: Debounce,
     windows: Debounce,
-    away: Debounce,
-    night: Debounce,
     noise: [Debounce; 8],
     app: usize,
     text: String,
@@ -28,8 +26,6 @@ impl Default for State {
             card_h: [0.0; 2],
             volume: Debounce::default(),
             windows: Debounce::default(),
-            away: Debounce::default(),
-            night: Debounce::default(),
             noise: Default::default(),
             app: 0,
             text: tr!("device_page.notice.default_text").into(),
@@ -206,33 +202,6 @@ fn cards(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     ui.allocate_rect(Rect::from_min_size(pos2(left, top), vec2(width, total.max(mh))), Sense::hover());
 }
 
-fn lock_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
-    let p = pal();
-    let d = &cx.snap.device;
-    w::group(ui, tr!("device_page.lock.title"), |ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
-        if w::switch(ui, d.away_enabled, tr!("device_page.lock.show_clock"), true).clicked() {
-            cx.send(Command::SetAwayEnabled(!d.away_enabled));
-        }
-        let en = d.away_enabled;
-        w::row(ui, 30.0, 10.0, |ui| {
-            w::text(ui, tr!("device_page.lock.brightness"), w::font(13.0), if en { p.text } else { p.text_disabled });
-            let shown = st.away.value(d.away_brightness as f32);
-            let sw = (ui.available_width() - 60.0).min(320.0);
-            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 5.0, sw, en, "");
-            if (v - shown).abs() > 0.01 {
-                st.away.moved(v);
-            }
-            w::pixel_text(ui, &format!("{}%", v.round() as i32), PixStyle::new(12), p.text);
-        });
-        if let Some(v) = st.away.poll(ui, 250) {
-            cx.send(Command::SetAwayBrightness(v.round() as u8));
-        }
-        let t = if cx.snap.away { tr!("device_page.lock.hint_locked") } else { tr!("device_page.lock.hint") };
-        w::hint_small(ui, t, 12.0);
-    });
-}
-
 fn alarm_group(ui: &mut Ui, cx: &mut Cx) {
     let p = pal();
     let alarms = cx.snap.alarms.clone();
@@ -349,46 +318,6 @@ fn noise_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     }
 }
 
-fn night_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
-    let p = pal();
-    let mut n = cx.snap.night;
-    w::group(ui, tr!("device_page.night.title"), |ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
-        if w::switch(ui, n.enabled, tr!("device_page.night.enable"), true).clicked() {
-            n.enabled = !n.enabled;
-        }
-        let color = if n.enabled { p.text } else { p.text_disabled };
-        let fmt = |v: i64| format!("{}:{:02}", v / 60, v % 60);
-        w::row(ui, 33.0, 10.0, |ui| {
-            for (label, id, value) in [(tr!("device_page.night.from"), "night-from", &mut n.from), (tr!("device_page.night.to"), "night-to", &mut n.to)] {
-                w::text(ui, label, w::font(13.0), color);
-                if let Some(v) = w::Spin::new(id, *value as i64, 0, 1425).step(15).width(124.0).fmt(&fmt).enabled(n.enabled).show(ui) {
-                    *value = v as u16;
-                }
-            }
-        });
-        w::row(ui, 30.0, 10.0, |ui| {
-            w::text(ui, tr!("device_page.lock.brightness"), w::font(13.0), color);
-            let shown = st.night.value(n.brightness as f32);
-            let sw = (ui.available_width() - 150.0).min(320.0);
-            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 5.0, sw, n.enabled, "");
-            if (v - shown).abs() > 0.01 {
-                st.night.moved(v);
-            }
-            let v = v.round() as i32;
-            let label = if v == 0 { tr!("device_page.night.off").to_string() } else { format!("{v}%") };
-            w::pixel_text(ui, &label, PixStyle::new(12), color);
-        });
-        if let Some(v) = st.night.poll(ui, 250) {
-            n.brightness = v.round() as u8;
-        }
-        w::hint_small(ui, tr!("device_page.night.hint"), 12.0);
-    });
-    if n != cx.snap.night {
-        cx.send(Command::SetNight(n));
-    }
-}
-
 fn notice_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     w::group(ui, tr!("device_page.notice.title"), |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -479,10 +408,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         let sub = if connected { tr!("device_page.subtitle") } else { tr!("device_page.subtitle_disconnected") };
         w::page_header(ui, tr!("device_page.title"), sub, |_| {});
         cards(ui, cx, st);
-        lock_group(ui, cx, st);
         alarm_group(ui, cx);
         noise_group(ui, cx, st);
-        night_group(ui, cx, st);
         notice_group(ui, cx, st);
         info_group(ui, cx);
         if cx.debug {

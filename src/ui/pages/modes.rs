@@ -1,16 +1,16 @@
 //! «Режимы» (§16.9): rotation, the list of modes with live thumbnails, the selected mode's
 //! card and its settings (§8.x), desktop notifications.
 
-use super::area;
+use super::{area, city};
 use crate::api::{Builtin, GAME_KEYS, SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
-use crate::live::{STUDIO, City, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
+use crate::live::{STUDIO, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
 use crate::ui::Cx;
+use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::{self, PixStyle};
 use crate::ui::textures;
 use crate::ui::theme::{WHITE, pal};
 use crate::ui::widgets::{self as w, Field, Key, Spin};
-use egui::{Align, Id, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
-use std::time::{Duration, Instant};
+use egui::{Align, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -34,10 +34,8 @@ impl Kind {
 #[derive(Default)]
 pub struct State {
     selected: Option<String>,
-    city_query: String,
-    city_typed: Option<Instant>,
-    city_sent: String,
-    result_focus: Option<usize>,
+    away: Debounce,
+    night: Debounce,
     repo_input: String,
     token_input: String,
     ignore_input: Option<String>,
@@ -48,6 +46,8 @@ pub struct State {
 const NOTIFY: &str = "notify";
 const RULES: &str = "rules";
 const SYSTEM: &str = "system";
+const LOCK: &str = "lock";
+const NIGHT: &str = "night";
 /// What the speaker runs by itself, after the modes of the app.
 const METER: &str = "meter";
 const GAMES: &str = "games";
@@ -68,6 +68,8 @@ pub fn icon_of(id: &str) -> &'static str {
         "visualizer" => "wave",
         RULES => "screen",
         SYSTEM => "power",
+        LOCK => "eye_off",
+        NIGHT => "moon",
         METER => "wave",
         GAMES => "game",
         _ => "bell",
@@ -223,6 +225,10 @@ fn overlays_box(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
             rows.push((id, title, if n == 0 { tr!("modes.rules.none").into() } else { trn!("modes.rules.count", n) }));
         }
     }
+    let off = || tr!("modes.auto.off").to_string();
+    let (d, night) = (&snap.device, &snap.night);
+    rows.push((NIGHT, tr!("device_page.night.title"), if night.enabled { format!("{}–{}", hhmm(night.from), hhmm(night.to)) } else { off() }));
+    rows.push((LOCK, tr!("modes.lock.title"), if d.away_enabled { format!("{}%", d.away_brightness) } else { off() }));
     w::panel_ex(ui, [6.0, 6.0, 6.0, 9.0], None, 0.0, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         for (id, title, status) in rows {
@@ -240,7 +246,7 @@ fn overlays_box(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
             let color = if current { p.accent_text } else { p.text };
             pixel::paint_icon(&painter, pos2(rect.left() + 12.0, rect.center().y - 6.0), icon_of(id), 1, color, None);
             pixel::paint_text(&painter, pos2(rect.left() + 32.0, rect.center().y - style.height(title) / 2.0), title, &style, color);
-            let g = w::galley_elided(ui, &status, w::font(11.0), p.text_dim, 110.0);
+            let g = w::galley_elided(ui, &status, w::font(11.0), p.text_dim, (rect.width() - 50.0 - style.measure(title).x).clamp(20.0, 110.0));
             painter.galley(pos2(rect.right() - 10.0 - g.size().x, rect.center().y - g.size().y / 2.0), g, p.text_dim);
             if resp.clicked() {
                 st.selected = Some(id.to_string());
@@ -358,7 +364,7 @@ fn send_mode(cx: &Cx, id: &str, c: ModeCommand) {
     cx.send(Command::Mode(id.to_string(), c));
 }
 
-fn clock_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, v: &ClockView) {
+fn clock_settings(ui: &mut Ui, cx: &mut Cx, v: &ClockView) {
     let p = pal();
     let faces = [(tr!("modes.clock.face_sky"), None), (tr!("modes.clock.face_neon"), None), (tr!("modes.clock.face_pixels"), None)];
     let face_label = tr!("modes.clock.face");
@@ -380,138 +386,8 @@ fn clock_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, v: &ClockView) {
     }
     w::hint_small(ui, tr!("modes.clock.native_hint"), 11.0);
     if !v.native {
-        city_settings(ui, cx, st, v);
+        city::line(ui, cx, v);
     }
-}
-
-/// The city of the weather, kept by the clock for all modes.
-fn city_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, v: &ClockView) {
-    let p = pal();
-    w::row(ui, 34.0, 8.0, |ui| {
-        w::pixel_icon(ui, "location", 2, p.text, Some(p.accent));
-        let h = 15.0 + if v.city.as_ref().is_some_and(|c| !c.region.is_empty()) { 14.0 } else { 0.0 };
-        let cw = ui.available_width() - if v.city.is_some() { 140.0 } else { 0.0 };
-        w::col(ui, cw.max(60.0), h, |ui| {
-            match &v.city {
-                Some(c) => {
-                    w::pixel_text(ui, &c.name, PixStyle::new(12), p.text);
-                    if !c.region.is_empty() {
-                        w::text(ui, &c.region, w::font(11.0), p.text_dim);
-                    }
-                }
-                None => {
-                    w::pixel_text(ui, tr!("modes.clock.no_city"), PixStyle::new(12), p.text_dim);
-                }
-            }
-        });
-        if v.city.is_some() {
-            w::right(ui, |ui| {
-                if Key::new(tr!("modes.clock.remove_weather")).icon("close").flat().show(ui).clicked() {
-                    send_mode(cx, "clock", ModeCommand::ClockClearCity);
-                }
-            });
-        }
-    });
-
-    // search with live results
-    let field_id = Id::new("city-search");
-    let busy = v.searching;
-    let mut field_resp = None;
-    w::row(ui, 32.0, 8.0, |ui| {
-        let width = ui.available_width() - if busy { 38.0 } else { 0.0 };
-        let hint = if v.city.is_some() { tr!("modes.clock.search_other") } else { tr!("modes.clock.search_hint") };
-        let r = w::text_field(ui, &mut st.city_query, Field { hint, width, id: Some(field_id), ..Default::default() });
-        if busy {
-            w::busy(ui);
-        }
-        field_resp = Some(r);
-    });
-    let r = field_resp.unwrap();
-    if r.changed() {
-        st.city_typed = Some(Instant::now());
-        st.result_focus = None;
-    }
-    if let Some(t) = st.city_typed {
-        if t.elapsed() >= Duration::from_millis(300) {
-            st.city_typed = None;
-            if st.city_query != st.city_sent {
-                st.city_sent = st.city_query.clone();
-                send_mode(cx, "clock", ModeCommand::ClockSearch(st.city_query.trim().to_string()));
-            }
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(300) - t.elapsed());
-        }
-    }
-    let pick = |cx: &Cx, st: &mut State, c: &City| {
-        send_mode(cx, "clock", ModeCommand::ClockPickCity(c.clone()));
-        st.city_query.clear();
-        st.city_sent.clear();
-        st.result_focus = None;
-    };
-    if w::submitted(ui, &r) && !v.results.is_empty() {
-        pick(cx, st, &v.results[0]);
-    }
-    if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !v.results.is_empty() {
-        st.result_focus = Some(0);
-        r.surrender_focus();
-    }
-    if let Some(i) = st.result_focus {
-        let n = v.results.len();
-        if n == 0 {
-            st.result_focus = None;
-        } else {
-            let (down, up, enter, esc) = ui.input(|inp| {
-                (inp.key_pressed(egui::Key::ArrowDown), inp.key_pressed(egui::Key::ArrowUp), inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape))
-            });
-            if down {
-                st.result_focus = Some((i + 1).min(n - 1));
-            } else if up {
-                if i == 0 {
-                    st.result_focus = None;
-                    ui.memory_mut(|m| m.request_focus(field_id));
-                } else {
-                    st.result_focus = Some(i - 1);
-                }
-            } else if enter {
-                let c = v.results[i.min(n - 1)].clone();
-                pick(cx, st, &c);
-            } else if esc {
-                st.result_focus = None;
-            }
-        }
-    }
-    let typed_pending = st.city_typed.is_some();
-    let show_results = !v.results.is_empty() || (st.city_query.chars().count() >= 2 && !busy && !typed_pending);
-    if show_results && !st.city_query.is_empty() || !v.results.is_empty() {
-        let width = ui.available_width();
-        let nothing = tr!("modes.clock.nothing_found");
-        let nothing_h = w::galley_wrapped(ui, nothing, w::font(13.0), p.text_dim, width - 24.0).size().y;
-        let h = if v.results.is_empty() { nothing_h + 16.0 } else { v.results.len() as f32 * 32.0 } + 8.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
-        w::well(ui.painter(), rect, 6.0, false);
-        let inner = rect.shrink(4.0);
-        let mut picked = None;
-        area(ui, inner, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if v.results.is_empty() {
-                let r = Rect::from_min_size(inner.min + vec2(8.0, 8.0), vec2(inner.width() - 16.0, nothing_h));
-                area(ui, r, |ui| w::para(ui, nothing, w::font(13.0), p.text_dim));
-            }
-            for (i, c) in v.results.iter().enumerate() {
-                let label = if c.region.is_empty() { c.name.clone() } else { format!("{}  ·  {}", c.name, c.region) };
-                if w::item_row(ui, &label, st.result_focus == Some(i), inner.width()).clicked() {
-                    picked = Some(c.clone());
-                }
-            }
-        });
-        if let Some(c) = picked {
-            pick(cx, st, &c);
-        }
-    }
-    if let Some(e) = &v.search_error {
-        w::para(ui, e, w::font(13.0), p.danger);
-    }
-    w::hint_small(ui, tr!("modes.clock.weather_hint"), 11.0);
 }
 
 fn player_settings(ui: &mut Ui, cx: &mut Cx, v: &NowPlayingView) {
@@ -785,7 +661,7 @@ fn notify_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         label_col(ui, tr!("modes.notify.ignore"), lw);
         let joined = n.ignore.join(", ");
         let buf = st.ignore_input.get_or_insert_with(|| joined.clone());
-        let width = (ui.available_width()).max(220.0);
+        let width = ui.available_width().max(80.0);
         let r = w::text_field(ui, buf, Field { hint: tr!("modes.notify.ignore_hint"), width, enabled: en, ..Default::default() });
         if r.lost_focus() {
             let list: Vec<String> = buf.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -873,6 +749,77 @@ fn rule_view(ui: &mut Ui, cx: &mut Cx, rule: &AppRule, new: &mut AppRule) {
             None => AppRule::KEEP_VIEW.to_string(),
             Some(i) => modes.get(i).map_or_else(|| format!("image:{}", gallery[i - modes.len()].id), |m| m.id.to_string()),
         };
+    }
+}
+
+fn hhmm(min: u16) -> String {
+    format!("{}:{:02}", min / 60, min % 60)
+}
+
+fn lock_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let p = pal();
+    let d = &cx.snap.device;
+    w::group(ui, tr!("device_page.lock.title"), |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        if w::switch(ui, d.away_enabled, tr!("device_page.lock.show_clock"), true).clicked() {
+            cx.send(Command::SetAwayEnabled(!d.away_enabled));
+        }
+        let en = d.away_enabled;
+        w::row(ui, 30.0, 10.0, |ui| {
+            w::text(ui, tr!("device_page.lock.brightness"), w::font(13.0), if en { p.text } else { p.text_disabled });
+            let shown = st.away.value(d.away_brightness as f32);
+            let sw = (ui.available_width() - 60.0).min(320.0);
+            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 5.0, sw, en, "");
+            if (v - shown).abs() > 0.01 {
+                st.away.moved(v);
+            }
+            w::pixel_text(ui, &format!("{}%", v.round() as i32), PixStyle::new(12), p.text);
+        });
+        if let Some(v) = st.away.poll(ui, 250) {
+            cx.send(Command::SetAwayBrightness(v.round() as u8));
+        }
+        let t = if cx.snap.away { tr!("device_page.lock.hint_locked") } else { tr!("device_page.lock.hint") };
+        w::hint_small(ui, t, 12.0);
+    });
+}
+
+fn night_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let p = pal();
+    let mut n = cx.snap.night;
+    w::group(ui, tr!("device_page.night.title"), |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        if w::switch(ui, n.enabled, tr!("device_page.night.enable"), true).clicked() {
+            n.enabled = !n.enabled;
+        }
+        let color = if n.enabled { p.text } else { p.text_disabled };
+        let fmt = |v: i64| hhmm(v as u16);
+        w::row(ui, 33.0, 10.0, |ui| {
+            for (label, id, value) in [(tr!("device_page.night.from"), "night-from", &mut n.from), (tr!("device_page.night.to"), "night-to", &mut n.to)] {
+                w::text(ui, label, w::font(13.0), color);
+                if let Some(v) = Spin::new(id, *value as i64, 0, 1425).step(15).width(124.0).fmt(&fmt).enabled(n.enabled).show(ui) {
+                    *value = v as u16;
+                }
+            }
+        });
+        w::row(ui, 30.0, 10.0, |ui| {
+            w::text(ui, tr!("device_page.lock.brightness"), w::font(13.0), color);
+            let shown = st.night.value(n.brightness as f32);
+            let sw = (ui.available_width() - 150.0).min(320.0);
+            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 5.0, sw, n.enabled, "");
+            if (v - shown).abs() > 0.01 {
+                st.night.moved(v);
+            }
+            let v = v.round() as i32;
+            let label = if v == 0 { tr!("device_page.night.off").to_string() } else { format!("{v}%") };
+            w::pixel_text(ui, &label, PixStyle::new(12), color);
+        });
+        if let Some(v) = st.night.poll(ui, 250) {
+            n.brightness = v.round() as u8;
+        }
+        w::hint_small(ui, tr!("device_page.night.hint"), 12.0);
+    });
+    if n != cx.snap.night {
+        cx.send(Command::SetNight(n));
     }
 }
 
@@ -1026,6 +973,12 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
         });
         return;
     }
+    if selected == LOCK {
+        return lock_group(ui, cx, st);
+    }
+    if selected == NIGHT {
+        return night_group(ui, cx, st);
+    }
     if selected == GAMES || selected == METER {
         let games = selected == GAMES;
         w::group(ui, if games { tr!("modes.games.title") } else { tr!("device_page.builtin.noise_meter") }, |ui| {
@@ -1054,10 +1007,10 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     w::group(ui, tr!("modes.settings.group"), |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
         match (&view, selected) {
-            (ModeView::Clock(v), _) => clock_settings(ui, cx, st, v),
+            (ModeView::Clock(v), _) => clock_settings(ui, cx, v),
             (ModeView::Weather, _) => {
-                if let Some(ModeView::Clock(v)) = cx.snap.modes.iter().find(|m| m.id == "clock").map(|m| m.view.clone()) {
-                    city_settings(ui, cx, st, &v);
+                if let Some(v) = city::view(cx) {
+                    city::line(ui, cx, &v);
                 }
             }
             (ModeView::Atmosphere(v), _) => {

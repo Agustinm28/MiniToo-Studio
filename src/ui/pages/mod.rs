@@ -1,5 +1,6 @@
 //! The pages (§16.7–16.12).
 
+mod city;
 mod claude;
 mod community;
 mod editor;
