@@ -3034,7 +3034,7 @@ impl Controller {
         let saved = ownface::Saved {
             slot,
             name,
-            design: d.design,
+            design: d.design.clone(),
             time: old.map_or_else(|| Local::now().timestamp(), |s| s.time),
             sent: old.map(|s| s.sent.clone()).unwrap_or_default(),
         };
@@ -3832,7 +3832,7 @@ impl Controller {
                 let Some(s) = self.own_faces.iter().find(|s| s.slot == slot) else { return };
                 match ownface::read_background(slot, usize::MAX) {
                     Some((frames, speed)) => {
-                        let d = ownface::Draft { slot: Some(slot), name: s.name.clone(), design: s.design, frames, speed, preview: Anim::default(), places: Vec::new() };
+                        let d = ownface::Draft { slot: Some(slot), name: s.name.clone(), design: s.design.clone(), frames, speed, preview: Anim::default(), places: Vec::new() };
                         self.own_face_draft(d);
                     }
                     None => self.faces_error(tr!("ownface.lost").into()),

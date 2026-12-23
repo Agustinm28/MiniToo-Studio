@@ -8,7 +8,8 @@ use crate::fonts::FontSpec;
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::i18n::tr;
 use crate::settings::Settings;
-use crate::protocol::{clock_field as field, ClockPicture, ClockTemperature, SpeakerClock};
+use crate::ownface::{Place, WEATHER as WEATHER_PART};
+use crate::protocol::{clock_field as field, ClockPicture, ClockTemperature, SpeakerClock, DEGREES};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Timelike};
 use std::time::Duration;
 use tiny_skia::PathBuilder;
@@ -851,6 +852,12 @@ struct Line {
     glow: bool,
     /// a dark edge of one pixel, for any background
     outline: bool,
+    /// top and height of what the pictures hold
+    ink: (f32, f32),
+    /// how far letters stick out of their places, left and right
+    over: (f32, f32),
+    /// percent of the size in the template
+    size: u16,
 }
 
 /// The lines of a face made by the user, crisp: only black pixels let the background through.
@@ -864,18 +871,35 @@ fn face_lines(d: &crate::ownface::Design, now: &NaiveDateTime) -> Vec<Line> {
     }
     // black itself would be a hole
     let color = Color::hex(if d.color == 0 { 0x080808 } else { d.color });
-    let line = |pattern: &str, px: f32, y: f32, left: bool| {
+    let user = Some(d.font.as_str()).filter(|f| !f.is_empty()).and_then(crate::fonts::user);
+    let sized = |pattern: &str, px: f32, y: f32, left: bool, size: u16| {
         // small and narrow, an «m» is a blot
-        let font = FontSpec { px, bold: true, mono: d.mono && px > 20.0, aa: false };
-        let mut l = Line::new(now, pattern, r(8.0, y, 144.0, (font.height().ceil() + 2.0).min(64.0)), font, color, false, false);
+        let font = FontSpec { px, bold: true, mono: d.mono && px > 20.0, aa: false, user };
+        let (x, w) = if size > 100 { (0.0, 160.0) } else { (8.0, 144.0) };
+        let mut l = Line::new(now, pattern, r(x, y, w, (font.height().ceil() + 2.0).min(64.0)), font, color, false, false);
         l.outline = d.outline;
-        let extra = if d.outline { 2.0 } else { 0.0 };
+        l.fit_ink();
+        let extra = if d.outline { 2.0 } else { 0.0 } + l.over.0 + l.over.1;
         let shift = if left { l.parts[0].1 - 6.0 } else { (extra * l.parts.len() as f32 / 2.0).round() };
         for (i, (_, x, w)) in l.parts.iter_mut().enumerate() {
             *x += extra * i as f32 - shift;
             *w += extra;
         }
         l
+    };
+    let part = std::cell::Cell::new(0);
+    let line = |pattern: &str, px: f32, y: f32, left: bool| {
+        let size = d.size[part.replace(1)];
+        let mut now_px = (px * size as f32 / 100.0).round().max(7.0);
+        loop {
+            let mut l = sized(pattern, now_px, y, left, size);
+            let [_, _, w, h] = l.place();
+            if l.font.px <= 6.0 || w <= WIDTH as i32 && h <= 64 && l.parts.iter().all(|p| p.2 <= 64.0) {
+                l.size = (l.font.px / px * 100.0).round() as u16;
+                return l;
+            }
+            now_px = l.font.px - 1.0;
+        }
     };
     // the weather goes above
     let down = if d.weather { 9.0 } else { 0.0 };
@@ -889,6 +913,7 @@ fn face_lines(d: &crate::ownface::Design, now: &NaiveDateTime) -> Vec<Line> {
     for (l, by) in lines.iter_mut().zip(d.moved) {
         let (dx, dy) = kept_inside(l.place(), by);
         l.rect.y += dy as f32;
+        l.ink.0 += dy as f32;
         l.parts.iter_mut().for_each(|p| p.1 += dx as f32);
     }
     lines
@@ -900,15 +925,30 @@ fn kept_inside([x, y, w, h]: [i32; 4], by: (i16, i16)) -> (i32, i32) {
     (keep(x, w, by.0, WIDTH as i32), keep(y, h, by.1, HEIGHT as i32))
 }
 
-/// What the user can drag: which of `Design::moved`, and where it is now.
-pub fn face_places(d: &crate::ownface::Design) -> Vec<(usize, [i32; 4])> {
-    let mut places: Vec<_> = face_lines(d, &Local::now().naive_local()).iter().map(Line::place).enumerate().collect();
+/// The letters a font needs for a face.
+pub fn face_letters() -> String {
+    let day = |m: u32, d: u32| NaiveDate::from_ymd_opt(2023, m, d).and_then(|d| d.and_hms_opt(0, 0, 0)).unwrap_or_default();
+    let mut all = String::from("0123456789:");
+    for l in face_lines(&Default::default(), &day(1, 1)) {
+        all.extend(l.parts.iter().flat_map(|((_, t), ..)| t).flat_map(|t| t.chars()).filter(|c| !c.is_whitespace()));
+    }
+    all
+}
+
+/// What the user can drag, where it is now.
+pub fn face_places(d: &crate::ownface::Design) -> Vec<Place> {
+    let lines = face_lines(d, &Local::now().naive_local());
+    let mut places: Vec<_> = lines.iter().enumerate().map(|(part, l)| Place { part, rect: l.place(), size: l.size }).collect();
     places.extend(face_weather(d).map(|(p, t)| {
-        let x = p.x.min(t.x);
-        (crate::ownface::WEATHER, [x, p.y, (p.x + p.w).max(t.x + ClockTemperature::W) - x, p.h].map(|v| v as i32))
+        let (x, y) = (p.x.min(t.x), p.y.min(t.y));
+        let (right, bottom) = ((p.x + p.w).max(t.x + t.font.w), (p.y + p.h).max(t.y + t.font.h));
+        Place { part: WEATHER_PART, rect: [x, y, right - x, bottom - y].map(|v| v as i32), size: (p.w as f32 / ICON * 100.0).round() as u16 }
     }));
     places
 }
+
+/// Side of the picture of the weather at its full size.
+const ICON: f32 = 36.0;
 
 /// The places of the weather on a face of the user: a picture and the degrees next to it.
 fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemperature)> {
@@ -916,24 +956,29 @@ fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemper
     if !d.weather {
         return None;
     }
-    const SIDE: i32 = 36;
-    const DEGREES: i32 = ClockTemperature::W as i32;
-    let ((x, y), tx) = match d.layout {
-        Layout::Center | Layout::TimeOnly => ((36, 2), 74),
-        Layout::Corner => ((118, 6), 64),
-        Layout::Top => ((118, 86), 64),
+    let side = (ICON * d.size[WEATHER_PART] as f32 / 100.0).round().clamp(16.0, 64.0) as i32;
+    let s = side as f32 / ICON;
+    // the nearest font to the size of the picture
+    let font = &DEGREES[if s < 0.5 { 0 } else if s < 0.8 { 1 } else { 2 }];
+    let (dw, dh) = (font.w as i32, font.h as i32);
+    let (w, h) = (side + 2 + dw, side.max(dh));
+    let (icon_first, x, y) = match d.layout {
+        Layout::Center | Layout::TimeOnly => (true, 81 - w / 2, 2),
+        Layout::Corner => (false, 154 - w, 6),
+        Layout::Top => (false, 154 - w, 86),
     };
-    let left = x.min(tx);
-    let (dx, dy) = kept_inside([left, y, (x + SIDE).max(tx + DEGREES) - left, SIDE], d.moved[crate::ownface::WEATHER]);
-    let (x, y, tx) = (x + dx, y + dy, tx + dx);
+    let (dx, dy) = kept_inside([x, y, w, h], d.moved[WEATHER_PART]);
+    let (left, top) = (x + dx, y + dy);
+    let (x, tx) = if icon_first { (left, left + side + 2) } else { (left + dw + 2, left) };
+    let (y, ty) = (top + (h - side) / 2, top + (h - dh) / 2);
     let icon = |code: i64, day: bool| {
         let mut c = Canvas::device();
         c.fill(Color::BLACK);
-        draw_weather_icon(&mut c, x as f32 + 4.0, y as f32 + 3.0, code, day);
+        weather_icon(&mut c, x as f32 + 4.0 * s, y as f32 + 3.0 * s, s, code, day);
         let drawn = c.to_frame();
         // half-dark edges would be dirt over a light background
         let lit = |x: i32, y: i32| (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y) && drawn.pixel(x as usize, y as usize).iter().any(|v| *v > 90);
-        for (py, px) in (y..y + SIDE).flat_map(|py| (x..x + SIDE).map(move |px| (py, px))) {
+        for (py, px) in (y..y + side).flat_map(|py| (x..x + side).map(move |px| (py, px))) {
             if !lit(px, py) {
                 let edge = d.outline && (-1..=1).any(|dy| (-1..=1).any(|dx| lit(px + dx, py + dy)));
                 c.set_pixel(px, py, if edge { Color::hex(0x101010) } else { Color::BLACK });
@@ -943,16 +988,26 @@ fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemper
     };
     let values = [true, false].into_iter().flat_map(|day| [0, 2, 63, 73, 45].map(|code| (code, day))).map(|(code, day)| icon(code, day)).collect();
     let color = if d.color == 0 { 0x080808 } else { d.color };
-    Some((ClockPicture { field: field::WEATHER, x: x as usize, y: y as usize, w: SIDE as usize, h: SIDE as usize, values }, ClockTemperature { x: tx as usize, y: y as usize + 5, color }))
+    Some((ClockPicture { field: field::WEATHER, x: x as usize, y: y as usize, w: side as usize, h: side as usize, values }, ClockTemperature { x: tx as usize, y: ty as usize, color, font, right: !icon_first, plate: d.outline && !font.edge }))
+}
+
+/// The background with what is under the degrees.
+fn with_plate(f: &Frame, t: Option<&ClockTemperature>) -> Canvas {
+    let mut c = Canvas::from_frame(f);
+    if let Some(t) = t.filter(|t| t.plate) {
+        c.fill_round_rect(t.x as f32, t.y as f32 - 1.0, t.font.w as f32, t.font.h as f32 + 2.0, 3.0, Color::hex(ClockTemperature::SHADE).with_alpha(190));
+    }
+    c
 }
 
 /// A face of the user for the speaker's memory; its place there is for the caller to set.
 pub fn face_clock(d: &crate::ownface::Design, frames: &[Frame], speed: u32) -> SpeakerClock {
     let lines = face_lines(d, &Local::now().naive_local());
+    let (sky, temperature) = face_weather(d).unzip();
     let background = frames
         .iter()
         .map(|f| {
-            let mut c = Canvas::from_frame(f);
+            let mut c = with_plate(f, temperature.as_ref());
             lines.iter().for_each(|l| l.fixed(&mut c, 1));
             c.to_frame()
         })
@@ -962,7 +1017,6 @@ pub fn face_clock(d: &crate::ownface::Design, frames: &[Frame], speed: u32) -> S
         c.fill(Color::BLACK);
         c
     };
-    let (sky, temperature) = face_weather(d).unzip();
     SpeakerClock { id: 0, background, speed, pictures: lines.iter().flat_map(|l| l.pictures(&empty)).chain(sky).collect(), temperature }
 }
 
@@ -974,11 +1028,13 @@ pub fn face_frames(d: &crate::ownface::Design, frames: &[Frame], now: &NaiveDate
     let clear = top.to_frame();
     lines.iter().for_each(|l| l.fixed(&mut top, 1));
     let (sky, temperature) = face_weather(d).unzip();
-    if let Some(t) = temperature {
+    if let Some(t) = &temperature {
         // an example, in the likeness of the speaker's font
-        let place = r(t.x as f32, t.y as f32, ClockTemperature::W as f32, ClockTemperature::H as f32);
-        let mut l = Line::new(now, "23°C", place, FontSpec { px: 20.0, bold: true, mono: true, aa: false }, Color::hex(t.color), false, false);
-        l.outline = true;
+        let place = r(t.x as f32, t.y as f32, t.font.w as f32, t.font.h as f32);
+        let mut l = Line::new(now, "23°C", place, FontSpec { px: t.font.px as f32 * 0.87, bold: true, mono: true, aa: false, user: None }, Color::hex(t.color), false, false);
+        l.outline = t.font.edge;
+        let part = &mut l.parts[0];
+        part.1 = if t.plate { part.1 } else if t.right { place.x + place.w - part.2 - 2.0 } else { place.x };
         l.fixed(&mut top, 1);
     }
     for p in lines.iter().flat_map(|l| l.pictures(&|_| Canvas::from_frame(&clear))).chain(sky) {
@@ -993,6 +1049,7 @@ pub fn face_frames(d: &crate::ownface::Design, frames: &[Frame], now: &NaiveDate
     let top = top.to_frame();
     frames
         .iter()
+        .map(|f| with_plate(f, temperature.as_ref()).to_frame())
         .map(|f| Frame::from_rgb(f.rgb().chunks_exact(3).zip(top.rgb().chunks_exact(3)).flat_map(|(f, t)| if t == [0; 3] { [f[0], f[1], f[2]] } else { [t[0], t[1], t[2]] }).collect()))
         .collect()
 }
@@ -1063,14 +1120,33 @@ impl Line {
             parts.push((t, x, w));
             x += w;
         }
-        Line { parts, rect, font, color, glow, outline: false }
+        Line { parts, rect, font, color, glow, outline: false, ink: (rect.y, rect.h), over: (0.0, 0.0), size: 100 }
+    }
+
+    /// Leaves no empty rows over and under the letters, and room for those that lean out.
+    fn fit_ink(&mut self) {
+        let base = (self.rect.y + (self.rect.h - self.font.height()) / 2.0 + self.font.ascent()).round();
+        let (mut top, mut bottom) = (0.0f32, 0.0f32);
+        for ch in self.parts.iter().flat_map(|((_, t), ..)| t).flat_map(|t| t.chars()) {
+            let g = crate::fonts::mono_glyph(&self.font, ch);
+            let Some(b) = g.path.as_ref().map(|p| p.bounds()) else { continue };
+            (top, bottom) = (top.min(b.top()), bottom.max(b.bottom()));
+            if self.font.user.is_some() {
+                self.over = (self.over.0.max((-b.left()).ceil()).min(4.0), self.over.1.max((b.right() - g.advance).ceil()).min(4.0));
+            }
+        }
+        let edge = if self.outline { 1.0 } else { 0.0 };
+        self.ink = (base + top.floor() - edge, bottom.ceil() - top.floor() + 2.0 * edge);
+        // the top of the screen may be over it
+        self.rect.y -= self.ink.0.min(0.0);
+        self.ink.0 = self.ink.0.max(0.0);
     }
 
     /// left, top, width, height
     fn place(&self) -> [i32; 4] {
         let left = self.parts.first().map_or(0.0, |p| p.1);
         let right = self.parts.last().map_or(0.0, |p| p.1 + p.2);
-        [left as i32, self.rect.y as i32, (right - left).ceil() as i32, self.rect.h as i32]
+        [left as i32, self.ink.0 as i32, (right - left).ceil() as i32, self.ink.1 as i32]
     }
 
     fn draw(&self, c: &mut Canvas, text: &str, x: f32) {
@@ -1092,7 +1168,7 @@ impl Line {
     fn fixed(&self, c: &mut Canvas, second: u32) {
         for ((f, t), x, _) in &self.parts {
             if *f == 0 && !(self.glow && t[0] == ":" && second % 2 == 0) {
-                self.draw(c, &t[0], *x);
+                self.draw(c, &t[0], *x + self.over.0);
             }
         }
     }
@@ -1104,15 +1180,16 @@ impl Line {
             .map(|(i, ((f, texts), x, w))| ClockPicture {
                 field: *f,
                 x: *x as usize,
-                y: self.rect.y as usize,
+                y: self.ink.0 as usize,
                 w: *w as usize,
-                h: self.rect.h as usize,
+                h: self.ink.1 as usize,
                 values: texts
                     .iter()
                     .map(|t| {
                         let mut c = still(0);
                         // short names stay next to the rest of the line
-                        let free = if i == last && i > 0 { 0.0 } else { (w - Canvas::text_width(t, self.font).ceil() - if self.outline { 2.0 } else { 0.0 }).max(0.0) };
+                        let room = w - Canvas::text_width(t, self.font).ceil() - self.over.1 - if self.outline { 2.0 } else { 0.0 };
+                        let free = if i == last && i > 0 { self.over.0 } else { room.max(self.over.0) };
                         self.draw(&mut c, t, x + free);
                         c.to_frame()
                     })
@@ -1167,6 +1244,11 @@ fn draw_cloud(c: &mut Canvas, ox: f32, oy: f32, s: f32, color: Color) {
 
 /// Vector weather icon (about 28×28) at (ox, oy).
 pub fn draw_weather_icon(c: &mut Canvas, ox: f32, oy: f32, code: i64, day: bool) {
+    weather_icon(c, ox, oy, 1.0, code, day);
+}
+
+/// The same, `s` times bigger.
+fn weather_icon(c: &mut Canvas, ox: f32, oy: f32, s: f32, code: i64, day: bool) {
     let sun = Color::rgb(255, 196, 64);
     let moon = Color::rgb(240, 232, 190);
     let cloud = Color::rgb(232, 236, 246);
@@ -1176,21 +1258,21 @@ pub fn draw_weather_icon(c: &mut Canvas, ox: f32, oy: f32, code: i64, day: bool)
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::PI / 4.0;
                 c.line_cap(
-                    ox + 12.0 + 10.0 * a.cos(),
-                    oy + 12.0 + 10.0 * a.sin(),
-                    ox + 12.0 + 13.0 * a.cos(),
-                    oy + 12.0 + 13.0 * a.sin(),
-                    2.0,
+                    ox + (12.0 + 10.0 * a.cos()) * s,
+                    oy + (12.0 + 10.0 * a.sin()) * s,
+                    ox + (12.0 + 13.0 * a.cos()) * s,
+                    oy + (12.0 + 13.0 * a.sin()) * s,
+                    2.0 * s,
                     sun,
                     LineCap::Square,
                 );
             }
-            c.fill_circle(ox + 12.0, oy + 12.0, 7.5, sun);
+            c.fill_circle(ox + 12.0 * s, oy + 12.0 * s, 7.5 * s, sun);
         } else {
             // crescent: a disc minus a shifted disc, drawn on a layer and composed
             let mut layer = Canvas::new(c.width(), c.height());
-            layer.fill_circle(ox + 12.0, oy + 12.0, 9.0, moon);
-            if let Some(cut) = PathBuilder::from_circle(ox + 17.0, oy + 8.0, 8.0) {
+            layer.fill_circle(ox + 12.0 * s, oy + 12.0 * s, 9.0 * s, moon);
+            if let Some(cut) = PathBuilder::from_circle(ox + 17.0 * s, oy + 8.0 * s, 8.0 * s) {
                 let paint = tiny_skia::Paint { anti_alias: true, blend_mode: tiny_skia::BlendMode::Clear, ..Default::default() };
                 layer.pixmap_mut().fill_path(&cut, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
             }
@@ -1199,31 +1281,31 @@ pub fn draw_weather_icon(c: &mut Canvas, ox: f32, oy: f32, code: i64, day: bool)
     }
     if code >= 1 {
         let small = code <= 2;
-        let (cx, cy) = (ox + if small { 6.0 } else { 0.0 }, oy + if small { 10.0 } else { 4.0 });
+        let (cx, cy) = (ox + if small { 6.0 * s } else { 0.0 }, oy + if small { 10.0 } else { 4.0 } * s);
         let color = if code >= 61 || code == 3 { dark.lighter(1.3) } else { cloud };
-        draw_cloud(c, cx, cy, if small { 0.85 } else { 1.1 }, color);
+        draw_cloud(c, cx, cy, if small { 0.85 } else { 1.1 } * s, color);
         let rain = Color::rgb(110, 170, 255);
         if (51..=67).contains(&code) || (80..=82).contains(&code) {
             for i in 0..3 {
                 let i = i as f32;
-                c.line_cap(cx + 7.0 + i * 6.0, cy + 21.0, cx + 4.0 + i * 6.0, cy + 27.0, 2.0, rain, LineCap::Round);
+                c.line_cap(cx + (7.0 + i * 6.0) * s, cy + 21.0 * s, cx + (4.0 + i * 6.0) * s, cy + 27.0 * s, 2.0 * s, rain, LineCap::Round);
             }
         }
         if (71..=77).contains(&code) || code == 85 || code == 86 {
             for i in 0..3 {
-                c.fill_circle(cx + 6.0 + i as f32 * 7.0, cy + 24.0 + (i % 2) as f32 * 3.0, 1.8, Color::WHITE);
+                c.fill_circle(cx + (6.0 + i as f32 * 7.0) * s, cy + (24.0 + (i % 2) as f32 * 3.0) * s, 1.8 * s, Color::WHITE);
             }
         }
         if code >= 95 {
-            let (bx, by) = (cx + 12.0, cy + 18.0);
+            let (bx, by) = (cx + 12.0 * s, cy + 18.0 * s);
             let pts = [(0.0, 0.0), (-5.0, 8.0), (-1.0, 8.0), (-4.0, 15.0), (4.0, 5.0), (0.0, 5.0)];
-            let poly: Vec<(f32, f32)> = pts.iter().map(|(x, y)| (bx + x, by + y)).collect();
+            let poly: Vec<(f32, f32)> = pts.iter().map(|(x, y)| (bx + x * s, by + y * s)).collect();
             c.fill_polygon(&poly, Color::rgb(255, 210, 60));
         }
         if code == 45 || code == 48 {
             for i in 0..2 {
-                let y = cy + 21.0 + i as f32 * 5.0;
-                c.line_cap(cx + 2.0, y, cx + 26.0, y, 2.0, cloud, LineCap::Round);
+                let y = cy + (21.0 + i as f32 * 5.0) * s;
+                c.line_cap(cx + 2.0 * s, y, cx + 26.0 * s, y, 2.0 * s, cloud, LineCap::Round);
             }
         }
     }
@@ -1249,9 +1331,9 @@ mod tests {
                 assert_eq!((own.background.len(), own.speed), (2, 100));
                 assert_eq!(own.pictures.iter().any(|p| p.field == field::WEATHER && p.values.len() == 10), weather);
                 let items = own.encode(0).config["ItemList"].to_string();
-                assert_eq!(items.contains(",52,24,32,3,1,448,FFFFFF,101010,0,"), weather);
+                assert_eq!(items.contains(",52,24,32,4,1,448,FFFFFF,101010,0,") || items.contains(",52,24,32,5,1,448,FFFFFF,101010,0,"), weather);
                 if let Some(t) = own.temperature {
-                    let over = |p: &&ClockPicture| t.x < p.x + p.w && p.x < t.x + ClockTemperature::W && t.y < p.y + p.h && p.y < t.y + ClockTemperature::H;
+                    let over = |p: &&ClockPicture| t.x < p.x + p.w && p.x < t.x + t.font.w && t.y < p.y + p.h && p.y < t.y + t.font.h;
                     assert_eq!(own.pictures.iter().find(over), None, "{layout:?}");
                 }
                 for p in &own.pictures {
@@ -1279,22 +1361,58 @@ mod tests {
         for layout in Layout::ALL {
             let d = Design { layout, weather: true, ..Default::default() };
             let before = face_places(&d);
-            let moved = face_places(&Design { moved: [(0, 0), (0, 0), (-3, 4)], ..d });
+            let moved = face_places(&Design { moved: [(0, 0), (0, 0), (-3, 4)], ..d.clone() });
             for (a, b) in before.iter().zip(&moved) {
-                let by = if a.0 == crate::ownface::WEATHER { [-3, 4] } else { [0, 0] };
-                assert_eq!([b.1[0] - a.1[0], b.1[1] - a.1[1], b.1[2], b.1[3]], [by[0], by[1], a.1[2], a.1[3]], "{layout:?}");
+                let by = if a.part == WEATHER_PART { [-3, 4] } else { [0, 0] };
+                let (a, b) = (a.rect, b.rect);
+                assert_eq!([b[0] - a[0], b[1] - a[1], b[2], b[3]], [by[0], by[1], a[2], a[3]], "{layout:?}");
             }
             for far in [(-999, -999), (999, 999), (i16::MIN, i16::MAX)] {
-                let d = Design { moved: [far; 3], ..d };
-                for p in &face_clock(&d, &[Frame::black()], 100).pictures {
-                    assert!(p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{layout:?} {far:?}");
-                }
-                for (_, [x, y, w, h]) in face_places(&d) {
-                    assert!(x >= 0 && y >= 0 && x + w <= WIDTH as i32 && y + h <= HEIGHT as i32, "{layout:?} {far:?}");
-                    assert!(x == 0 || x + w == WIDTH as i32, "it reaches the edge");
+                let mut last = [0; 3];
+                for size in [40, 70, 100, 160, 400] {
+                    let d = Design { moved: [far; 3], size: [size; 3], ..d.clone() };
+                    let (sky, degrees) = face_weather(&d).unwrap();
+                    assert!(sky.x + sky.w <= degrees.x || degrees.x + degrees.font.w <= sky.x, "{layout:?} {size}");
+                    assert!(degrees.font.edge || degrees.plate, "readable on any background");
+                    assert_eq!(degrees.font, &DEGREES[match size { 40 => 0, 70 => 1, _ => 2 }]);
+                    for p in &face_clock(&d, &[Frame::black()], 100).pictures {
+                        assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{layout:?} {far:?} {size}: field {}", p.field);
+                    }
+                    for Place { part, rect: [x, y, w, h], size: real } in face_places(&d) {
+                        assert!(x >= 0 && y >= 0 && x + w <= WIDTH as i32 && y + h <= HEIGHT as i32, "{layout:?} {far:?} {size}");
+                        assert!(x == 0 || x + w == WIDTH as i32, "it reaches the edge");
+                        assert!(w * h >= last[part] && real <= size.max(55) + 5, "{layout:?} {size}: {real}");
+                        last[part] = w * h;
+                    }
                 }
             }
         }
+    }
+
+    /// Fonts of this computer: `CLOCK_PNG=<folder> cargo test fonts_of_the_system -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn fonts_of_the_system() {
+        let t = std::time::Instant::now();
+        let list = loop {
+            match crate::fonts::families(face_letters) {
+                Some(l) => break l,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        println!("{} fonts in {:?}", list.len(), t.elapsed());
+        for name in list {
+            for size in [60, 100, 400] {
+                let d = crate::ownface::Design { font: name.clone(), size: [size; 3], ..Default::default() };
+                for p in &face_clock(&d, &[Frame::black()], 100).pictures {
+                    assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{name} {size}: field {}", p.field);
+                }
+                if let Ok(dir) = std::env::var("CLOCK_PNG") {
+                    std::fs::write(format!("{dir}/font {name} {size}.png"), face_frames(&d, &[Frame::solid(40, 80, 200)], &at(23, 48, 0))[0].png()).unwrap();
+                }
+            }
+        }
+        println!("{:?}", t.elapsed());
     }
 
     #[test]

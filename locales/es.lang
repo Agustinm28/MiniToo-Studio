@@ -915,7 +915,7 @@ ownface.name = Nombre
 ownface.color = Otro color
 ownface.outline = Borde oscuro, para que se lea sobre cualquier fondo
 ownface.weather = Clima, que el parlante mantiene al día
-ownface.drag = Arrastrá la hora, la fecha o el clima en la pantalla. Una plantilla los devuelve a su lugar.
+ownface.drag = Arrastrá la hora, la fecha o el clima; la esquina de cada uno cambia su tamaño. Una plantilla deja todo como al principio.
 ownface.save = Guardar
 ownface.cancel = Volver
 ownface.memory = Se escribe en la memoria del parlante solo al enviar.
@@ -925,8 +925,8 @@ ownface.layout.center = Centro
 ownface.layout.corner = Esquina
 ownface.layout.top = Arriba
 ownface.layout.time = Solo la hora
-ownface.font.wide = Ancha
-ownface.font.narrow = Angosta
+ownface.font.wide = Ancha (DejaVu)
+ownface.font.narrow = Angosta (DejaVu)
 
 # ---------------------------------------------------------------- weather and atmosphere
 weather.title = Clima

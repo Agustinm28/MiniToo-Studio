@@ -253,18 +253,37 @@ pub struct SpeakerClock {
     pub temperature: Option<ClockTemperature>,
 }
 
-/// Where the speaker writes the degrees, like «-12°C», in a font of its own.
+/// A font of the speaker for the degrees, with the minus and the «°C».
+#[derive(Debug, PartialEq)]
+pub struct DegreesFont {
+    id: u32,
+    /// room for «-12°C»
+    pub w: usize,
+    pub h: usize,
+    /// of the letters
+    pub px: u8,
+    /// draws an edge in the second color
+    pub edge: bool,
+}
+
+/// Small to big; the speaker has no bigger one with the «°C».
+pub static DEGREES: [DegreesFont; 3] =
+    [DegreesFont { id: 458, w: 26, h: 10, px: 9, edge: false }, DegreesFont { id: 420, w: 36, h: 14, px: 13, edge: false }, DegreesFont { id: 448, w: 52, h: 24, px: 23, edge: true }];
+
+/// Where the speaker writes the degrees, like «-12°C».
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClockTemperature {
     pub x: usize,
     pub y: usize,
     pub color: u32,
+    pub font: &'static DegreesFont,
+    /// against the right edge of its place, not the left one
+    pub right: bool,
+    /// in the middle of a dark plate of the background, for a font without an edge
+    pub plate: bool,
 }
 
 impl ClockTemperature {
-    /// the text goes in the middle
-    pub const W: usize = 52;
-    pub const H: usize = 24;
     /// The edge of the letters.
     pub const SHADE: u32 = 0x101010;
 }
@@ -374,9 +393,10 @@ impl SpeakerClock {
                 format!("{},{},{},{},{},4,1,2,FFFFFF,FF0000,{id},{name}", p.x, p.y, p.w, p.h, p.field)
             })
             .collect();
-        // the speaker updates only the first place of a field. Font 448 has the minus and the degrees
+        // the speaker updates only the first place of a field
         items.extend(self.temperature.map(|t| {
-            format!("{},{},{},{},{},3,1,448,{:06X},{:06X},0,", t.x, t.y, ClockTemperature::W, ClockTemperature::H, clock_field::TEMPERATURE, t.color, ClockTemperature::SHADE)
+            let align = if t.plate { 3 } else if t.right { 5 } else { 4 };
+            format!("{},{},{},{},{},{align},1,{},{:06X},{:06X},0,", t.x, t.y, t.font.w, t.font.h, clock_field::TEMPERATURE, t.font.id, t.color, ClockTemperature::SHADE)
         }));
         let name = format!("{:016x}", fnv(format!("{}{items:?}", files[0].0).as_bytes()));
         let config = serde_json::json!({

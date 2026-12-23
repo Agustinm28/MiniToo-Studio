@@ -949,7 +949,7 @@ ownface.name = Name
 ownface.color = Another color
 ownface.outline = Dark edge, readable on any background
 ownface.weather = Weather, which the speaker keeps up to date
-ownface.drag = Drag the time, the date or the weather on the screen. A template puts them back.
+ownface.drag = Drag the time, the date or the weather; the corner of each one resizes it. A template puts everything back.
 ownface.save = Save
 ownface.cancel = Back
 ownface.memory = Written to the speaker's memory only when sent.
@@ -959,8 +959,8 @@ ownface.layout.center = Center
 ownface.layout.corner = Corner
 ownface.layout.top = Top
 ownface.layout.time = Only the time
-ownface.font.wide = Wide
-ownface.font.narrow = Narrow
+ownface.font.wide = Wide (DejaVu)
+ownface.font.narrow = Narrow (DejaVu)
 
 # ---------------------------------------------------------------- weather and atmosphere
 weather.title = Weather

@@ -958,7 +958,7 @@ ownface.name = Название
 ownface.color = Другой цвет
 ownface.outline = Тёмный контур, чтобы читалось на любом фоне
 ownface.weather = Погода, колонка обновляет её сама
-ownface.drag = Перетащите время, дату или погоду на экране. Шаблон вернёт их на место.
+ownface.drag = Перетащите время, дату или погоду; угол каждого меняет размер. Шаблон вернёт всё как было.
 ownface.save = Сохранить
 ownface.cancel = Назад
 ownface.memory = Записывается в память колонки только при отправке.
@@ -968,8 +968,8 @@ ownface.layout.center = По центру
 ownface.layout.corner = В углу
 ownface.layout.top = Сверху
 ownface.layout.time = Только время
-ownface.font.wide = Широкий
-ownface.font.narrow = Узкий
+ownface.font.wide = Широкий (DejaVu)
+ownface.font.narrow = Узкий (DejaVu)
 
 # ---------------------------------------------------------------- weather and atmosphere
 weather.title = Погода

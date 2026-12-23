@@ -42,7 +42,7 @@ impl Layout {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Design {
     pub layout: Layout,
     pub color: u32,
@@ -55,6 +55,29 @@ pub struct Design {
     /// from their places in the layout
     #[serde(default)]
     pub moved: [(i16, i16); 3],
+    /// how big each of the three is, percent
+    #[serde(default = "full_size")]
+    pub size: [u16; 3],
+    /// a font of the system, or empty for the app's own
+    #[serde(default)]
+    pub font: String,
+}
+
+fn full_size() -> [u16; 3] {
+    [100; 3]
+}
+
+pub const SIZES: std::ops::RangeInclusive<u16> = 40..=400;
+
+/// A part of the face that can be dragged and resized.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    /// which of [`Design::moved`]
+    pub part: usize,
+    /// left, top, width, height
+    pub rect: [i32; 4],
+    /// percent; less than asked for when there is no room
+    pub size: u16,
 }
 
 /// The third of [`Design::moved`].
@@ -64,7 +87,7 @@ pub const COLORS: [u32; 8] = [0xffffff, 0xffd23c, 0xff7a3c, 0xff3c5a, 0xff3cac, 
 
 impl Default for Design {
     fn default() -> Self {
-        Design { layout: Layout::Center, color: COLORS[0], mono: false, outline: true, weather: false, moved: [(0, 0); 3] }
+        Design { layout: Layout::Center, color: COLORS[0], mono: false, outline: true, weather: false, moved: [(0, 0); 3], size: full_size(), font: String::new() }
     }
 }
 
@@ -84,9 +107,15 @@ impl Saved {
     /// Changes with everything that is seen: the names of the days are pictures too.
     pub fn key(&self, mac: &str) -> String {
         let d = &self.design;
-        let mut more = if d.weather { "weather and degrees " } else { "" }.to_string();
+        let mut more = if d.weather { "weather, degrees " } else { "" }.to_string();
         if d.moved != [(0, 0); 3] {
             more += &format!("{:?} ", d.moved);
+        }
+        if d.size != full_size() {
+            more += &format!("{:?} ", d.size);
+        }
+        if !d.font.is_empty() {
+            more += &format!("{:?} ", d.font);
         }
         format!("{} {:?} {:x} {} {} {more}{} {} {mac}", self.time, d.layout, d.color, d.mono, d.outline, crate::i18n::current().code, crate::i18n::twelve_hours())
     }
@@ -109,8 +138,7 @@ pub struct Draft {
     pub frames: Vec<Frame>,
     pub speed: u32,
     pub preview: Anim,
-    /// what can be dragged: which of [`Design::moved`], left, top, width, height
-    pub places: Vec<(usize, [i32; 4])>,
+    pub places: Vec<Place>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -169,10 +197,9 @@ mod tests {
         let s = Saved { slot: 2, name: "a \"b\"".into(), design: Design { layout: Layout::Corner, ..Default::default() }, time: 5, sent: String::new() };
         let t = serde_json::to_string(&vec![s.clone()]).unwrap();
         assert_eq!(serde_json::from_str::<Vec<Saved>>(&t).unwrap(), [s.clone()]);
-        let other = Saved { design: Design { mono: true, ..s.design }, ..s.clone() };
+        let other = Saved { design: Design { mono: true, ..s.design.clone() }, ..s.clone() };
         assert_ne!(s.key("m"), other.key("m"));
-        let old = t.replace(",\"weather\":false,\"moved\":[[0,0],[0,0],[0,0]]", "");
-        assert_ne!(old, t);
-        assert_eq!(serde_json::from_str::<Vec<Saved>>(&old).unwrap(), [s], "saved before there was weather");
+        let old = r#"[{"slot":2,"name":"a \"b\"","design":{"layout":"Corner","color":16777215,"mono":false,"outline":true},"time":5}]"#;
+        assert_eq!(serde_json::from_str::<Vec<Saved>>(old).unwrap(), [s], "saved by the first version");
     }
 }

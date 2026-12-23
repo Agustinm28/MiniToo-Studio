@@ -1,6 +1,9 @@
-//! Bundled DejaVu fonts (the device screens are drawn with DejaVu Sans on every platform).
+//! Bundled DejaVu fonts (the device screens are drawn with DejaVu Sans on every platform) and, for
+//! the faces of the user, the fonts of the system.
 
 use ab_glyph::{Font as _, FontRef};
+use parking_lot::RwLock;
+use resvg::usvg::fontdb;
 use std::sync::OnceLock;
 
 pub static SANS_TTF: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
@@ -26,17 +29,92 @@ pub struct FontSpec {
     pub mono: bool,
     /// anti-aliasing; `false` thresholds coverage for crisp pixel text
     pub aa: bool,
+    /// a font of the system instead, from [`user`]
+    pub user: Option<usize>,
+}
+
+struct UserFont {
+    bytes: &'static [u8],
+    index: u32,
+    face: FontRef<'static>,
+}
+
+/// Fonts asked for by name, kept for good.
+// ponytail: never freed, up to `LARGEST` for each font tried; map the files if that is too much
+static USED: RwLock<Vec<(String, Option<&'static UserFont>)>> = RwLock::new(Vec::new());
+
+/// Those of thousands of ideograms are bigger, for a dozen letters.
+const LARGEST: usize = 5 << 20;
+
+fn system() -> &'static fontdb::Database {
+    static DB: OnceLock<fontdb::Database> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
+fn find(family: &str) -> Option<fontdb::ID> {
+    system().query(&fontdb::Query { families: &[fontdb::Family::Name(family)], weight: fontdb::Weight::BOLD, ..Default::default() })
+}
+
+/// For [`FontSpec::user`]; `None` if it is not installed. The first call reads the list of fonts.
+pub fn user(family: &str) -> Option<usize> {
+    let place = |used: &[(String, Option<&'static UserFont>)]| used.iter().position(|(n, _)| n == family).map(|i| used[i].1.map(|_| i));
+    if let Some(known) = place(&USED.read()) {
+        return known;
+    }
+    let load = |bytes: &[u8], index: u32| {
+        FontRef::try_from_slice_and_index(bytes, index).ok().filter(|_| bytes.len() <= LARGEST)?;
+        let bytes: &'static [u8] = Box::leak(bytes.into());
+        let face = FontRef::try_from_slice_and_index(bytes, index).ok()?;
+        Some(&*Box::leak(Box::new(UserFont { bytes, index, face })))
+    };
+    let font = find(family).and_then(|id| system().with_face_data(id, load)).flatten();
+    let mut used = USED.write();
+    if let Some(known) = place(&used) {
+        return known;
+    }
+    used.push((family.to_string(), font));
+    font.map(|_| used.len() - 1)
+}
+
+fn used(i: usize) -> Option<&'static UserFont> {
+    USED.read().get(i).and_then(|f| f.1)
+}
+
+/// The fonts of the system that have all the `letters`; `None` while they are being looked at.
+pub fn families(letters: impl FnOnce() -> String) -> Option<&'static [String]> {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let letters = letters();
+        std::thread::spawn(move || LIST.set(list(&letters)));
+    });
+    LIST.get().map(Vec::as_slice)
+}
+
+fn list(letters: &str) -> Vec<String> {
+    let mut names: Vec<String> = system().faces().filter_map(|f| f.families.first()).map(|f| f.0.clone()).filter(|n| !n.starts_with(['.', '@'])).collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    let has_all = |bytes: &[u8], index: u32| {
+        bytes.len() <= LARGEST && FontRef::try_from_slice_and_index(bytes, index).is_ok_and(|f| letters.chars().all(|c| f.glyph_id(c).0 != 0))
+    };
+    names.retain(|n| find(n).and_then(|id| system().with_face_data(id, has_all)).unwrap_or(false));
+    names
 }
 
 impl FontSpec {
     pub const fn sans(px: f32) -> Self {
-        FontSpec { px, bold: false, mono: false, aa: true }
+        FontSpec { px, bold: false, mono: false, aa: true, user: None }
     }
     pub const fn bold(px: f32) -> Self {
-        FontSpec { px, bold: true, mono: false, aa: true }
+        FontSpec { px, bold: true, mono: false, aa: true, user: None }
     }
     pub const fn mono(px: f32) -> Self {
-        FontSpec { px, bold: false, mono: true, aa: true }
+        FontSpec { px, bold: false, mono: true, aa: true, user: None }
     }
     pub const fn with_bold(mut self) -> Self {
         self.bold = true;
@@ -48,7 +126,7 @@ impl FontSpec {
     }
 
     pub fn face(&self) -> &'static FontRef<'static> {
-        face(self.bold, self.mono)
+        self.user.and_then(used).map_or_else(|| face(self.bold, self.mono), |f| &f.face)
     }
 
     pub fn scale(&self) -> ab_glyph::PxScale {
@@ -134,18 +212,21 @@ mod mono {
         static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
     }
 
-    fn bytes(index: usize) -> &'static [u8] {
-        [SANS_TTF, SANS_BOLD_TTF, MONO_TTF, MONO_BOLD_TTF][index]
+    /// the bundled ones, then those of the user
+    fn font(index: usize) -> FontRef<'static> {
+        let bundled = [SANS_TTF, SANS_BOLD_TTF, MONO_TTF, MONO_BOLD_TTF];
+        let user = index.checked_sub(bundled.len()).and_then(super::used).and_then(|f| FontRef::from_index(f.bytes, f.index).ok());
+        user.unwrap_or_else(|| FontRef::new(bundled[index % bundled.len()]).expect("bundled font"))
     }
 
     pub fn glyph(spec: &FontSpec, ch: char) -> Arc<MonoGlyph> {
-        let key: Key = ((spec.mono as usize) * 2 + spec.bold as usize, spec.px.to_bits());
+        let key: Key = (spec.user.map_or((spec.mono as usize) * 2 + spec.bold as usize, |i| 4 + i), spec.px.to_bits());
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if let Some(g) = c.glyphs.get(&(key, ch)) {
                 return g.clone();
             }
-            let font = FontRef::new(bytes(key.0)).expect("bundled font");
+            let font = font(key.0);
             let outlines = font.outline_glyphs();
             let size = Size::new(spec.px);
             let hinters = c.hinters.entry(key).or_insert_with(|| {

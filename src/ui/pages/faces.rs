@@ -6,7 +6,7 @@ use crate::community::Art;
 use crate::ui::Cx;
 use crate::ui::theme::{WHITE, hex, pal};
 use crate::ui::widgets::{self as w, Field, Key};
-use crate::ownface::{self, Layout, Mine};
+use crate::ownface::{self, Layout, Mine, Place, SIZES};
 use crate::ui::textures;
 use crate::watchfaces::{FAVORITES, Secret};
 use egui::{Rect, Sense, Ui, pos2, vec2};
@@ -228,7 +228,7 @@ fn editor(ui: &mut Ui, cx: &mut Cx) {
     let p = pal();
     let own = &cx.snap.own_faces;
     let Some(d) = &own.draft else { return };
-    let (mut name, mut design) = (d.name.clone(), d.design);
+    let (mut name, mut design) = (d.name.clone(), d.design.clone());
     let all = ui.available_rect_before_wrap();
     let factor = if all.width() < 720.0 { 1.25 } else { 2.0 };
     let (_, size) = w::screen_size(factor);
@@ -244,7 +244,8 @@ fn editor(ui: &mut Ui, cx: &mut Cx) {
         let keys = Layout::ALL.map(|l| Key::new(l.title()).flat().checked(l == design.layout));
         if let Some(i) = w::flow_keys(ui, None, keys.into(), 4.0) {
             design.layout = Layout::ALL[i];
-            design.moved = Default::default();
+            let new = ownface::Design::default();
+            (design.moved, design.size) = (new.moved, new.size);
         }
         w::hint(ui, tr!("ownface.drag"));
         w::row(ui, 28.0, 6.0, |ui| {
@@ -264,8 +265,16 @@ fn editor(ui: &mut Ui, cx: &mut Cx) {
                 design.color = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
             }
         });
-        if let Some(i) = w::tabs(ui, &[(tr!("ownface.font.wide"), None), (tr!("ownface.font.narrow"), None)], design.mono as usize) {
+        let system = crate::fonts::families(crate::live::clock::face_letters);
+        if system.is_none() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let mut fonts = vec![tr!("ownface.font.wide"), tr!("ownface.font.narrow")];
+        fonts.extend(system.unwrap_or_default().iter().map(String::as_str));
+        let known = fonts.iter().skip(2).position(|f| *f == design.font).map(|i| i + 2);
+        if let Some(i) = w::combo(ui, "own-font", &fonts, known.unwrap_or(design.mono as usize), 240.0) {
             design.mono = i == 1;
+            design.font = if i < 2 { String::new() } else { fonts[i].to_string() };
         }
         if w::checkbox(ui, design.outline, tr!("ownface.outline"), true).clicked() {
             design.outline = !design.outline;
@@ -296,25 +305,42 @@ fn editor(ui: &mut Ui, cx: &mut Cx) {
     }
 }
 
-/// The time, the date and the weather follow the mouse over the preview.
-fn drag_places(ui: &mut Ui, glass: Rect, places: &[(usize, [i32; 4])], design: &mut ownface::Design) {
+/// The time, the date and the weather follow the mouse over the preview; a corner resizes them.
+fn drag_places(ui: &mut Ui, glass: Rect, places: &[Place], design: &mut ownface::Design) {
     let unit = glass.width() / 160.0;
-    for &(i, [x, y, w, h]) in places {
+    let accent = pal().accent;
+    for place in places {
+        let (i, [x, y, w, h]) = (place.part, place.rect);
         let rect = Rect::from_min_size(glass.min + vec2(x as f32, y as f32) * unit, vec2(w as f32, h as f32) * unit);
         let id = ui.id().with(("own-place", i));
-        let resp = ui.interact(rect, id, Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::Grab);
-        if resp.hovered() || resp.dragged() {
-            ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, pal().accent), egui::StrokeKind::Inside);
+        let body = ui.interact(rect, id, Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::Grab);
+        let corner = Rect::from_center_size(rect.max - vec2(4.0, 4.0), vec2(16.0, 16.0));
+        let corner = ui.interact(corner, id.with("corner"), Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeNwSe);
+        if [&body, &corner].iter().any(|r| r.hovered() || r.dragged()) {
+            ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+            ui.painter().rect_filled(Rect::from_center_size(rect.max - vec2(4.0, 4.0), vec2(8.0, 8.0)), 2.0, accent);
         }
-        if resp.drag_started() {
-            ui.data_mut(|m| m.insert_temp(id, (design.moved[i], x, y)));
+        if body.drag_started() || corner.drag_started() {
+            ui.data_mut(|m| m.insert_temp(id, (design.moved[i], *place)));
         }
-        let from = ui.input(|i| i.pointer.press_origin()).zip(resp.interact_pointer_pos());
-        let start = ui.data(|m| m.get_temp::<((i16, i16), i32, i32)>(id));
-        if let (true, Some((a, b)), Some((was, x, y))) = (resp.dragged(), from, start) {
+        let Some((was, start)) = ui.data(|m| m.get_temp::<((i16, i16), Place)>(id)) else { continue };
+        let [x, y, w, h] = start.rect;
+        let from = ui.input(|i| i.pointer.press_origin());
+        let by = |r: &egui::Response| from.zip(r.interact_pointer_pos()).filter(|_| r.dragged()).map(|(a, b)| (b - a) / unit);
+        if let Some(d) = by(&body) {
             // not further than the edge, or it would lag on the way back
-            let by = |d: f32, at: i32, size: i32, all: i32| ((d / unit).round() as i32).clamp(-at, (all - size - at).max(-at)) as i16;
-            design.moved[i] = (was.0 + by(b.x - a.x, x, w, 160), was.1 + by(b.y - a.y, y, h, 128));
+            let by = |d: f32, at: i32, size: i32, all: i32| (d.round() as i32).clamp(-at, (all - size - at).max(-at)) as i16;
+            design.moved[i] = (was.0 + by(d.x, x, w, 160), was.1 + by(d.y, y, h, 128));
+        }
+        if let Some(d) = by(&corner) {
+            let (w, h) = (w as f32, h as f32);
+            let times = ((w + d.x) * w + (h + d.y) * h) / (w * w + h * h);
+            design.size[i] = ((start.size as f32 * times).round() as i32).clamp(*SIZES.start() as i32, *SIZES.end() as i32) as u16;
+            // the opposite corner stays
+            design.moved[i] = (0, 0);
+            if let Some(p) = crate::live::clock::face_places(design).iter().find(|p| p.part == i) {
+                design.moved[i] = ((x - p.rect[0]) as i16, (y - p.rect[1]) as i16);
+            }
         }
     }
 }
