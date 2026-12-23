@@ -877,6 +877,7 @@ community.popular = Популярные
 community.by = автор: {author}
 community.save = Сохранить в галерею
 community.saved = Уже в галерее
+community.background = Сделать фоном циферблата
 community.tip = щелчок — отправить на колонку
 community.empty = Ничего не найдено.
 community.retry = Повторить
@@ -914,7 +915,9 @@ faces.weather_note = Чтобы видеть погоду, выберите го
 faces.weather_ours = Погода: {city}. Приложение обновляет её каждый час, колонка хранит прогноз на 5 дней
 faces.builtin = Из колонки
 faces.favorites = Избранное
-faces.favorites_empty = Пока пусто: наведите на циферблат и нажмите звёздочку
+faces.favorites_empty = Избранного пока нет: наведите мышь на любой циферблат — свой, Divoom или из сообщества — и нажмите звёздочку
+faces.favorites_all = Все
+faces.favorites_store = Чтобы видеть циферблаты магазина, войдите на вкладке Divoom.
 faces.tip = щелчок — показать на колонке; первый раз занимает несколько секунд
 
 # ---------------------------------------------------------------- the user's own faces

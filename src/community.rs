@@ -646,6 +646,12 @@ pub fn file_end(id: i64) -> String {
     format!(" ({id}).png")
 }
 
+/// Whether a name of the gallery is one of those.
+pub fn is_file(name: &str) -> bool {
+    let id = name.strip_suffix(").png").and_then(|n| n.rsplit_once(" (")).map_or("", |n| n.1);
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())
+}
+
 /// What can be in a file name.
 pub fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() && !"<>:\"/\\|?*".contains(*c)).take(40).collect::<String>().trim().to_string()
@@ -660,6 +666,13 @@ pub fn file_name(a: &Art) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_of_the_community_are_known() {
+        let a = Art { id: 42, file: String::new(), name: "x".into(), author: "me (7)".into(), likes: 0, thumb: None };
+        assert!(is_file(&file_name(&a)) && file_name(&a).ends_with(&file_end(42)));
+        assert!(["a.png", "a ().png", "a (x1).png", "a (1).gif", "a (1)"].iter().all(|n| !is_file(n)));
+    }
 
     #[test]
     fn reads_a_tree_of_blocks() {

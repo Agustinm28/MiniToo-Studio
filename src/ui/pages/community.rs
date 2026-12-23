@@ -1,9 +1,9 @@
 //! Community: works of other people from the Divoom service, to the speaker or the gallery.
 
-use super::area;
-use crate::api::{Command, Fit};
+use super::{area, editor};
+use crate::api::{Command, Fit, GalleryItemView};
 use crate::community::{Art, CATEGORIES, Query, file_end};
-use crate::ui::Cx;
+use crate::ui::{Cx, FACES_PAGE};
 use crate::ui::theme::{WHITE, pal};
 use crate::ui::widgets::{self as w, Field, Key};
 use egui::{Rect, Sense, Ui, pos2, vec2};
@@ -12,6 +12,37 @@ use egui::{Rect, Sense, Ui, pos2, vec2};
 pub struct State {
     text: String,
     started: bool,
+    /// what to do with a work once it is in the gallery
+    want: Option<(i64, Want)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Favorite,
+    Background,
+}
+
+fn saved(cx: &Cx, id: i64) -> Option<GalleryItemView> {
+    let end = file_end(id);
+    cx.snap.image.gallery.iter().find(|g| g.name.ends_with(&end)).cloned()
+}
+
+impl State {
+    /// Goes on with the work that was asked for, on any page.
+    pub fn arrived(&mut self, cx: &mut Cx, editor: &mut editor::State, here: bool) {
+        let Some((id, want)) = self.want else { return };
+        if want == Want::Background && !here {
+            self.want = None; // the user went elsewhere
+        } else if let Some(item) = saved(cx, id) {
+            self.want = None;
+            if want == Want::Favorite {
+                cx.send(Command::GalleryFavorite(item.id, true));
+            } else {
+                editor.background(item);
+                cx.go = Some(FACES_PAGE);
+            }
+        }
+    }
 }
 
 const FACTOR: f32 = 0.75;
@@ -78,7 +109,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             for (n, a) in view.items.iter().enumerate() {
                 let cell = Rect::from_min_size(all.min + vec2((n % cols) as f32 * cell_w, (n / cols) as f32 * cell_h), vec2(cell_w, cell_h));
                 if ui.is_rect_visible(cell) {
-                    art_cell(ui, cx, a, cell);
+                    art_cell(ui, cx, st, a, cell);
                 }
             }
             // the next page comes when the end is near
@@ -89,7 +120,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     });
 }
 
-fn art_cell(ui: &mut Ui, cx: &mut Cx, a: &Art, cell: Rect) {
+fn art_cell(ui: &mut Ui, cx: &mut Cx, st: &mut State, a: &Art, cell: Rect) {
     let p = pal();
     let (bezel, size) = w::screen_size(FACTOR);
     let min = pos2((cell.center().x - size.x / 2.0).round(), cell.top() + 4.0);
@@ -99,8 +130,9 @@ fn art_cell(ui: &mut Ui, cx: &mut Cx, a: &Art, cell: Rect) {
     let resp = ui.interact(hit, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = ui.rect_contains_pointer(hit);
     let painter = ui.painter().clone();
-    let end = file_end(a.id);
-    let saved = cx.snap.image.gallery.iter().any(|g| g.name.ends_with(&end));
+    let item = saved(cx, a.id);
+    let saved = item.is_some();
+    let favorite = item.as_ref().is_some_and(|g| g.favorite);
     let glass = w::paint_screen_frame(&painter, min, FACTOR, false, false);
     if let Some((f, frames)) = &a.thumb {
         let tex = cx.tex.frame(ui.ctx(), &format!("art{}", a.id), f, glass);
@@ -124,24 +156,42 @@ fn art_cell(ui: &mut Ui, cx: &mut Cx, a: &Art, cell: Rect) {
         let g = w::galley_elided(ui, text, w::font(11.0), color, size.x);
         painter.galley(pos2(frame.center().x - g.size().x / 2.0, frame.bottom() + 5.0 + n as f32 * 15.0), g, color);
     }
-    let mut on_key = false;
+    let key = |n: f32| Rect::from_min_size(min + vec2(bezel + 3.0 + n * 25.0, bezel + 3.0), vec2(22.0, 22.0));
+    // what to get it for: only keep it, send it, or something more
+    let mut get = None;
     if hovered || saved {
-        let r = Rect::from_min_size(min + vec2(bezel + 3.0, bezel + 3.0), vec2(22.0, 22.0));
         let (icon, tip) = if saved { ("check", tr!("community.saved")) } else { ("down", tr!("community.save")) };
-        if w::mini_key(ui, r, icon, saved, tip).clicked() {
-            cx.send(Command::CommunityGet(a.id, false));
-            on_key = true;
+        if w::mini_key(ui, key(0.0), icon, saved, tip).clicked() {
+            get = Some((false, None));
+        }
+    }
+    if hovered || favorite {
+        let tip = if favorite { tr!("image.thumb.unfavorite") } else { tr!("image.thumb.favorite") };
+        if w::mini_key(ui, key(1.0), "star", favorite, tip).clicked() {
+            match &item {
+                Some(g) => return cx.send(Command::GalleryFavorite(g.id.clone(), !favorite)),
+                None => get = Some((false, Some(Want::Favorite))),
+            }
         }
     }
     if hovered {
-        let r = Rect::from_min_size(frame.max - vec2(bezel + 25.0, bezel + 25.0), vec2(22.0, 22.0));
-        if w::mini_key(ui, r, "send", true, tr!("image.send")).clicked() {
-            cx.send(Command::CommunityGet(a.id, true));
-            on_key = true;
+        let right = glass.right() - 25.0;
+        if w::mini_key(ui, Rect::from_min_size(pos2(right, glass.top() + 3.0), vec2(22.0, 22.0)), "image", false, tr!("community.background")).clicked() {
+            get = Some((false, Some(Want::Background)));
+        }
+        if w::mini_key(ui, Rect::from_min_size(pos2(right, glass.bottom() - 25.0), vec2(22.0, 22.0)), "send", true, tr!("image.send")).clicked() {
+            get = Some((true, None));
         }
     }
-    if resp.clicked() && !on_key {
-        cx.send(Command::CommunityGet(a.id, true));
+    if resp.clicked() && get.is_none() {
+        get = Some((true, None));
+    }
+    // one at a time
+    if let Some((send, want)) = get
+        && (saved || cx.snap.community.busy.is_none())
+    {
+        st.want = want.map(|w| (a.id, w));
+        cx.send(Command::CommunityGet(a.id, send));
     }
     let name = if a.name.is_empty() { String::new() } else { format!("{}\n", a.name) };
     w::tip(resp, &format!("{name}{author}  ·  ♥ {}\n{}", a.likes, tr!("community.tip")));

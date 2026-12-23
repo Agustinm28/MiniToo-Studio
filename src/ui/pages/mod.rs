@@ -74,6 +74,7 @@ impl Pages {
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
         let ui = &mut child;
         ui.shrink_clip_rect(rect);
+        self.community.arrived(cx, &mut self.editor, page == ui::COMMUNITY_PAGE);
         match page {
             ui::SCREEN_PAGE => screen::show(ui, cx, &mut self.screen),
             ui::MODES_PAGE => modes::show(ui, cx, &mut self.modes, modes::Kind::Interactive),
@@ -83,7 +84,7 @@ impl Pages {
             ui::COMMUNITY_PAGE => community::show(ui, cx, &mut self.community),
             ui::FACES_PAGE => faces::own(ui, cx, &mut self.editor),
             ui::STORE_PAGE => faces::store(ui, cx, &mut self.faces),
-            ui::FAVORITES_PAGE => faces::favorites(ui, cx, &mut self.faces),
+            ui::FAVORITES_PAGE => faces::favorites(ui, cx, &mut self.faces, &mut self.editor),
             ui::DEVICE_PAGE => device::show(ui, cx, &mut self.device),
             _ => settings::show(ui, cx, &mut self.settings),
         }

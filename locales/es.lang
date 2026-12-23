@@ -835,6 +835,7 @@ community.popular = Populares
 community.by = de {author}
 community.save = Guardar en la galería
 community.saved = Ya está en la galería
+community.background = Usar como fondo de un face
 community.tip = clic para enviar al parlante
 community.empty = No hay obras para esta búsqueda.
 community.retry = Reintentar
@@ -872,7 +873,9 @@ faces.weather_note = Para ver el clima, elegí tu ciudad en Ajustes
 faces.weather_ours = Clima de {city}: lo carga esta app cada hora. El parlante guarda 5 días de pronóstico
 faces.builtin = Del parlante
 faces.favorites = Favoritos
-faces.favorites_empty = Todavía no hay favoritos: pasá el mouse sobre un face y tocá la estrella
+faces.favorites_empty = Todavía no hay favoritos: pasá el mouse sobre cualquier face, tuyo, de Divoom o de la comunidad, y tocá la estrella
+faces.favorites_all = Todos
+faces.favorites_store = Iniciá sesión en la pestaña Divoom para ver los de la tienda.
 faces.tip = clic para mostrar en el parlante; la primera vez tarda unos segundos
 
 # ---------------------------------------------------------------- the user's own faces

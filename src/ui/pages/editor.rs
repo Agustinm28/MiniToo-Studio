@@ -73,6 +73,8 @@ struct Editor {
     seen: HashMap<usize, Frame>,
     seen_at: (u64, String),
     adding: Option<mpsc::Receiver<Result<Source, String>>>,
+    /// what is being added goes under the rest
+    bottom: bool,
     /// being saved: the count of saves before, the revision and whether to leave then
     saving: Option<([u32; 2], u64, bool)>,
     leaving: bool,
@@ -87,6 +89,8 @@ type Opened = Result<Work, String>;
 pub struct State {
     editor: Option<Editor>,
     opening: Option<mpsc::Receiver<Opened>>,
+    /// a picture to put under the open work, or under a new one
+    under: Option<GalleryItemView>,
     /// looked for a draft
     started: bool,
     pub error: Option<String>,
@@ -135,7 +139,7 @@ fn from_picture(dir: &Path, path: &Path, name: &str, item: Option<&GalleryItemVi
 
 impl State {
     pub fn is_open(&self) -> bool {
-        self.editor.is_some() || self.opening.is_some()
+        self.editor.is_some() || self.opening.is_some() || self.under.is_some()
     }
 
     /// The first time, what was left without saving.
@@ -164,6 +168,10 @@ impl State {
             let layers = if item.work { Work::open(&dir, &item.id) } else { Err(String::new()) };
             let _ = tx.send(layers.or_else(|_| from_picture(&dir, &item.file, &item.name, Some(&item))));
         }));
+    }
+
+    pub fn background(&mut self, item: GalleryItemView) {
+        self.under = Some(item);
     }
 
     pub fn edit_file(&mut self, ctx: &egui::Context, cx: &Cx, path: &Path, name: &str) {
@@ -203,6 +211,7 @@ impl Editor {
             seen: HashMap::new(),
             seen_at: Default::default(),
             adding: None,
+            bottom: false,
             saving: None,
             leaving: false,
             typing: false,
@@ -299,6 +308,27 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             Err(e) => st.error = Some(e),
         }
     }
+    // after the draft is open: nothing of it is lost
+    if st.opening.is_none()
+        && st.editor.as_ref().is_none_or(|e| e.adding.is_none())
+        && let Some(item) = st.under.take()
+    {
+        let dir = cx.snap.image.dir.clone();
+        if let Some(e) = &mut st.editor {
+            e.bottom = true;
+            e.adding = Some(in_thread(ui.ctx(), move |tx| {
+                let _ = tx.send(read(&dir, &item.file).map(|s| Source { name: item.name.clone(), ..s }));
+            }));
+        } else {
+            st.opening = Some(in_thread(ui.ctx(), move |tx| {
+                // a work apart: the picture stays in the gallery
+                let _ = tx.send(from_picture(&dir, &item.file, &item.name, Some(&item)).map(|mut w| {
+                    w.saved = None;
+                    w
+                }));
+            }));
+        }
+    }
     if st.opening.is_some() {
         w::busy(ui);
         return;
@@ -308,7 +338,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         loop {
             match rx.try_recv() {
                 Ok(Ok(src)) => {
-                    o.w.add(src.layer());
+                    if o.bottom { o.w.background(src.layer()) } else { o.w.add(src.layer()) }
                     o.error = None;
                     o.touch();
                 }
@@ -317,7 +347,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
                     o.adding = Some(rx);
                     break;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    o.bottom = false;
+                    break;
+                }
             }
         }
     }
@@ -761,7 +794,7 @@ fn canvas(ui: &mut Ui, cx: &mut Cx, o: &mut Editor, space: Rect) {
             painter.rect_stroke(r.intersect(rect), 0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
             painter.rect_stroke(r.intersect(rect), 0, Stroke::new(1.0, WHITE), StrokeKind::Outside);
         }
-    } else if let Some((r, _)) = o.w.layer().filter(|l| l.visible).and_then(|l| o.place(l)) {
+    } else if let Some((r, _)) = o.w.layer().filter(|l| l.visible).and_then(|l| o.place(l)).filter(|(r, _)| r[2] > 1.0) {
         let r = on_canvas(r, rect);
         painter.rect_stroke(r, 2, Stroke::new(1.5, p.accent), StrokeKind::Inside);
         painter.rect_filled(corner(r), 2, p.accent);

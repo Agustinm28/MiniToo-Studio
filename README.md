@@ -40,7 +40,8 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
   speaker keeps them up to date by itself; it holds five of those faces, and the next one takes the
   place of the one shown longest ago. Everything opens again with its layers.
 - 🌐 **Community.** Search and browse the works of the Divoom community without an account, always
-  with their author, and send one to the speaker or keep it in the gallery. The service is not
+  with their author, and send one to the speaker, keep it in the gallery or use it as the background
+  of your own face. The service is not
   official and may change; encrypted works are left out.
 - 🕰️ **Faces.** Clocks of Divoom's store, with favorites, written to the speaker's memory. Needs a
   Divoom account (e-mail and password) and a speaker connected once to the phone app. Faces with

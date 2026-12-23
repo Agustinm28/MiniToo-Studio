@@ -227,6 +227,18 @@ impl Work {
         self.now.frame = 0;
     }
 
+    /// Under everything, in the place of the picture that was there.
+    pub fn background(&mut self, kind: Kind) {
+        if matches!(self.now.layers.first(), Some(Layer { kind: Kind::Picture { .. }, .. })) {
+            self.mark();
+            (self.now.layers[0].kind, self.now.layers[0].visible) = (kind, true);
+            (self.now.at, self.now.frame) = (0, 0);
+        } else {
+            self.add(kind);
+            self.move_layer(0);
+        }
+    }
+
     pub fn remove(&mut self) {
         if self.now.at < self.now.layers.len() {
             self.mark();
@@ -726,6 +738,9 @@ mod tests {
         assert!(!d.can_move(false) && d.can_move(true));
         d.now.at = 2;
         assert!(!d.can_move(true), "the speaker draws the time over everything");
+        let mut b = d.clone();
+        b.background(Source::add(&dir, "c.png", &animated(&[7], 100)).unwrap().layer());
+        assert_eq!((b.now.layers.len(), b.now.at, b.still(0).pixel(50, 50)), (4, 0, [7, 0, 0]), "instead of the first picture");
         let order = |d: &Work| d.now.layers.iter().map(|l| l.id).collect::<Vec<_>>();
         let ids = order(&d);
         d.now.at = 0;

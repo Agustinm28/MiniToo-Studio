@@ -2,8 +2,8 @@
 
 use super::{IMAGE_FILTERS, area, editor, pick_files, pick_folder};
 use crate::api::{Builtin, Command, GalleryFilter, GalleryItemView};
-use crate::community::Art;
-use crate::ui::Cx;
+use crate::community::{self, Art};
+use crate::ui::{Cx, FACES_PAGE};
 use crate::ui::theme::{WHITE, pal};
 use crate::ui::widgets::{self as w, Field, Key};
 use crate::watchfaces::{FAVORITES, Secret};
@@ -21,8 +21,22 @@ pub struct State {
     asked: Option<i64>,
     /// the screens the speaker brings, not the store
     builtin: bool,
-    /// the favorite pictures, not the faces
-    pictures: bool,
+    favorites: Origin,
+}
+
+/// Where a favorite comes from.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Origin {
+    #[default]
+    All,
+    Own,
+    Store,
+    Community,
+}
+
+enum Favorite<'a> {
+    Picture(&'a GalleryItemView),
+    Face(&'a Art),
 }
 
 const FACTOR: f32 = 0.75;
@@ -117,45 +131,62 @@ pub fn store(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     });
 }
 
-pub fn favorites(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
-    let view = &cx.snap.watchfaces;
+pub fn favorites(ui: &mut Ui, cx: &mut Cx, st: &mut State, ed: &mut editor::State) {
+    let snap = cx.snap;
+    let view = &snap.watchfaces;
+    ed.start(ui.ctx(), cx);
     page(ui, |ui| {
-        let keys = [(tr!("nav.store"), "clock"), (tr!("ownface.title"), "image")];
-        let keys = keys.iter().enumerate().map(|(i, (name, icon))| Key::new(name).icon(icon).flat().checked(st.pictures == (i == 1))).collect();
+        let origins = [
+            (Origin::All, tr!("faces.favorites_all"), "star"),
+            (Origin::Own, tr!("ownface.title"), "image"),
+            (Origin::Store, tr!("nav.store"), "clock"),
+            (Origin::Community, tr!("nav.community"), "sparkle"),
+        ];
+        let keys = origins.iter().map(|(o, name, icon)| Key::new(name).icon(icon).flat().checked(st.favorites == *o)).collect();
         if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
-            st.pictures = i == 1;
+            st.favorites = origins[i].0;
         }
-        if st.pictures {
-            let items: Vec<_> = cx.snap.image.gallery.iter().filter(|g| g.favorite).collect();
-            if items.is_empty() {
-                w::hint(ui, tr!("image.gallery.empty_favorites"));
+        let origin = st.favorites;
+        let has = |o| origin == Origin::All || origin == o;
+        let ready = match origin {
+            Origin::Store => connected(ui, cx, st),
+            Origin::All => begin(cx, st),
+            _ => false,
+        };
+        if origin == Origin::Store && !ready {
+            return;
+        }
+        let mut items: Vec<Favorite> = Vec::new();
+        for g in snap.image.gallery.iter().filter(|g| g.favorite) {
+            if has(if community::is_file(&g.name) { Origin::Community } else { Origin::Own }) {
+                items.push(Favorite::Picture(g));
             }
-            grid(ui, "favorite-pictures", items.len(), |ui, n, r| {
-                let i = items[n];
-                let resp = screen_cell(ui, cx, &format!("f/{}", i.id), &i.name, i.thumb.as_ref(), false, r).0;
-                if resp.clicked() {
-                    cx.send(Command::GallerySend(i.id.clone()));
-                }
-                w::tip(resp, &format!("{}\n{}", i.name, tr!("image.send")));
-            });
-            return;
         }
-        if !connected(ui, cx, st) {
-            return;
+        if ready {
+            ask(cx, st, FAVORITES as i64);
         }
-        ask(cx, st, FAVORITES as i64);
-        if view.store.query.category != FAVORITES {
-            return;
+        let listed = ready && view.store.query.category == FAVORITES;
+        if listed {
+            items.extend(view.store.items.iter().map(Favorite::Face));
         }
-        if view.store.items.is_empty() && !view.store.loading {
+        // those of the store need the account to be shown
+        let missing = has(Origin::Store) && !view.favorites.is_empty() && !listed;
+        if missing && view.signed_in && view.store.error.is_none() {
+            w::row(ui, 20.0, 8.0, w::busy);
+        } else if missing {
+            w::hint(ui, tr!("faces.favorites_store"));
+        } else if items.is_empty() && !(listed && view.store.loading) {
             w::hint(ui, tr!("faces.favorites_empty"));
         }
-        faces(ui, cx);
+        grid(ui, "favorites", items.len(), |ui, n, r| match items[n] {
+            Favorite::Picture(i) => own_cell(ui, cx, ed, i, r),
+            Favorite::Face(a) => face_cell(ui, cx, a, r),
+        });
     });
 }
 
-/// The account and the speaker's number, that the store needs, and its errors. False when it can not be shown.
-fn connected(ui: &mut Ui, cx: &mut Cx, st: &mut State) -> bool {
+/// Asks for the store the first time; true when it can be shown.
+fn begin(cx: &Cx, st: &mut State) -> bool {
     let view = &cx.snap.watchfaces;
     if !view.signed_in || !view.speaker {
         st.started = false;
@@ -166,6 +197,13 @@ fn connected(ui: &mut Ui, cx: &mut Cx, st: &mut State) -> bool {
             cx.send(Command::FacesLoad);
         }
     }
+    view.signed_in && view.speaker && !view.classes.is_empty()
+}
+
+/// The account and the speaker's number, that the store needs, and its errors. False when it can not be shown.
+fn connected(ui: &mut Ui, cx: &mut Cx, st: &mut State) -> bool {
+    let view = &cx.snap.watchfaces;
+    begin(cx, st);
     if !view.signed_in {
         sign_in(ui, cx, st);
     } else if !view.speaker {
@@ -346,7 +384,9 @@ fn own_cell(ui: &mut Ui, cx: &mut Cx, st: &mut editor::State, i: &GalleryItemVie
         if w::mini_key(ui, at_corner(glass, true, false), "trash", false, tr!("image.thumb.remove")).clicked() {
             return cx.send(Command::GalleryRemove(i.id.clone()));
         }
-        if w::mini_key(ui, at_corner(glass, true, true), "pencil", false, tr!("ownface.edit")).clicked() {
+        // from the favorites: another work may be open
+        if !st.is_open() && w::mini_key(ui, at_corner(glass, true, true), "pencil", false, tr!("ownface.edit")).clicked() {
+            cx.go = Some(FACES_PAGE);
             return st.edit(ui.ctx(), cx, i);
         }
     }

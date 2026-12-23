@@ -869,6 +869,7 @@ community.popular = Popular
 community.by = by {author}
 community.save = Save to the gallery
 community.saved = Already in the gallery
+community.background = Use as the background of a face
 community.tip = click to send to the speaker
 community.empty = No works found.
 community.retry = Try again
@@ -906,7 +907,9 @@ faces.weather_note = To see the weather, choose your city in Settings
 faces.weather_ours = Weather of {city}: this app loads it every hour. The speaker keeps 5 days of forecast
 faces.builtin = Speaker's own
 faces.favorites = Favorites
-faces.favorites_empty = No favorites yet: point at a face and press the star
+faces.favorites_empty = No favorites yet: put the mouse over any face, yours, of Divoom or of the community, and press the star
+faces.favorites_all = All
+faces.favorites_store = Sign in on the Divoom tab to see those of the store.
 faces.tip = click to show on the speaker; the first time takes a few seconds
 
 # ---------------------------------------------------------------- the user's own faces
