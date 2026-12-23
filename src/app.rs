@@ -2766,7 +2766,7 @@ impl Controller {
         let Some(doc) = &self.image else { return };
         if std::mem::take(&mut self.image_for_face) {
             let name = std::path::Path::new(&doc.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            return self.own_face_draft(ownface::Draft { slot: None, name, design: Default::default(), frames, speed, preview: Anim::default() });
+            return self.own_face_draft(ownface::Draft { slot: None, name, design: Default::default(), frames, speed, preview: Anim::default(), places: Vec::new() });
         }
         let (name, path, anim) = (doc.name.clone(), doc.path.clone(), doc.anim.clone());
         self.set_streaming(false);
@@ -3016,6 +3016,7 @@ impl Controller {
         self.settings.set_int("ui/page", self.page as i64);
         Arc::make_mut(&mut self.watchfaces).store.error = None;
         let frames = crate::live::clock::face_frames(&d.design, &d.frames, &Local::now().naive_local());
+        d.places = crate::live::clock::face_places(&d.design);
         d.preview = Anim { frames: Arc::new(frames), speed: d.speed, revision: d.preview.revision + 1 };
         Arc::make_mut(&mut self.own_faces_view).draft = Some(d);
     }
@@ -3831,7 +3832,7 @@ impl Controller {
                 let Some(s) = self.own_faces.iter().find(|s| s.slot == slot) else { return };
                 match ownface::read_background(slot, usize::MAX) {
                     Some((frames, speed)) => {
-                        let d = ownface::Draft { slot: Some(slot), name: s.name.clone(), design: s.design, frames, speed, preview: Anim::default() };
+                        let d = ownface::Draft { slot: Some(slot), name: s.name.clone(), design: s.design, frames, speed, preview: Anim::default(), places: Vec::new() };
                         self.own_face_draft(d);
                     }
                     None => self.faces_error(tr!("ownface.lost").into()),

@@ -237,13 +237,16 @@ fn editor(ui: &mut Ui, cx: &mut Cx) {
         let tex = cx.tex.frame(ui.ctx(), &format!("own-preview/{i}"), f, glass);
         w::paint_texture(ui.painter(), glass, tex, WHITE);
     }
+    drag_places(ui, glass, &d.places, &mut design);
     area(ui, Rect::from_min_max(pos2(all.left() + size.x + 24.0, all.top()), all.max), |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
         w::text_field(ui, &mut name, Field { hint: tr!("ownface.name"), width: 240.0, ..Default::default() });
         let keys = Layout::ALL.map(|l| Key::new(l.title()).flat().checked(l == design.layout));
         if let Some(i) = w::flow_keys(ui, None, keys.into(), 4.0) {
             design.layout = Layout::ALL[i];
+            design.moved = Default::default();
         }
+        w::hint(ui, tr!("ownface.drag"));
         w::row(ui, 28.0, 6.0, |ui| {
             for c in ownface::COLORS {
                 let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
@@ -290,6 +293,29 @@ fn editor(ui: &mut Ui, cx: &mut Cx) {
     });
     if name != d.name || design != d.design {
         cx.send(Command::OwnFaceChange(name, design));
+    }
+}
+
+/// The time, the date and the weather follow the mouse over the preview.
+fn drag_places(ui: &mut Ui, glass: Rect, places: &[(usize, [i32; 4])], design: &mut ownface::Design) {
+    let unit = glass.width() / 160.0;
+    for &(i, [x, y, w, h]) in places {
+        let rect = Rect::from_min_size(glass.min + vec2(x as f32, y as f32) * unit, vec2(w as f32, h as f32) * unit);
+        let id = ui.id().with(("own-place", i));
+        let resp = ui.interact(rect, id, Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::Grab);
+        if resp.hovered() || resp.dragged() {
+            ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, pal().accent), egui::StrokeKind::Inside);
+        }
+        if resp.drag_started() {
+            ui.data_mut(|m| m.insert_temp(id, (design.moved[i], x, y)));
+        }
+        let from = ui.input(|i| i.pointer.press_origin()).zip(resp.interact_pointer_pos());
+        let start = ui.data(|m| m.get_temp::<((i16, i16), i32, i32)>(id));
+        if let (true, Some((a, b)), Some((was, x, y))) = (resp.dragged(), from, start) {
+            // not further than the edge, or it would lag on the way back
+            let by = |d: f32, at: i32, size: i32, all: i32| ((d / unit).round() as i32).clamp(-at, (all - size - at).max(-at)) as i16;
+            design.moved[i] = (was.0 + by(b.x - a.x, x, w, 160), was.1 + by(b.y - a.y, y, h, 128));
+        }
     }
 }
 

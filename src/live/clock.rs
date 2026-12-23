@@ -879,13 +879,35 @@ fn face_lines(d: &crate::ownface::Design, now: &NaiveDateTime) -> Vec<Line> {
     };
     // the weather goes above
     let down = if d.weather { 9.0 } else { 0.0 };
-    match d.layout {
+    let mut lines = match d.layout {
         Layout::Center => vec![line(hours, 46.0, 24.0 + down, false), line(&date, 14.0, 82.0 + down, false)],
         Layout::Corner => vec![line(hours, 30.0, 72.0, true), line(&date, 12.0, 106.0, true)],
         Layout::Top => vec![line(hours, 34.0, 2.0, false), line(&date, 12.0, 42.0, false)],
         Layout::TimeOnly if twelve => vec![line(hours, 50.0, 28.0 + down, false), line("%p", 14.0, 92.0 + down, false)],
         Layout::TimeOnly => vec![line(hours, 50.0, 34.0 + down, false)],
+    };
+    for (l, by) in lines.iter_mut().zip(d.moved) {
+        let (dx, dy) = kept_inside(l.place(), by);
+        l.rect.y += dy as f32;
+        l.parts.iter_mut().for_each(|p| p.1 += dx as f32);
     }
+    lines
+}
+
+/// `by`, or less if the place (left, top, width, height) would leave the screen.
+fn kept_inside([x, y, w, h]: [i32; 4], by: (i16, i16)) -> (i32, i32) {
+    let keep = |at: i32, size: i32, by: i16, all: i32| (at + by as i32).min(all - size).max(0) - at;
+    (keep(x, w, by.0, WIDTH as i32), keep(y, h, by.1, HEIGHT as i32))
+}
+
+/// What the user can drag: which of `Design::moved`, and where it is now.
+pub fn face_places(d: &crate::ownface::Design) -> Vec<(usize, [i32; 4])> {
+    let mut places: Vec<_> = face_lines(d, &Local::now().naive_local()).iter().map(Line::place).enumerate().collect();
+    places.extend(face_weather(d).map(|(p, t)| {
+        let x = p.x.min(t.x);
+        (crate::ownface::WEATHER, [x, p.y, (p.x + p.w).max(t.x + ClockTemperature::W) - x, p.h].map(|v| v as i32))
+    }));
+    places
 }
 
 /// The places of the weather on a face of the user: a picture and the degrees next to it.
@@ -895,11 +917,15 @@ fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemper
         return None;
     }
     const SIDE: i32 = 36;
+    const DEGREES: i32 = ClockTemperature::W as i32;
     let ((x, y), tx) = match d.layout {
         Layout::Center | Layout::TimeOnly => ((36, 2), 74),
         Layout::Corner => ((118, 6), 64),
         Layout::Top => ((118, 86), 64),
     };
+    let left = x.min(tx);
+    let (dx, dy) = kept_inside([left, y, (x + SIDE).max(tx + DEGREES) - left, SIDE], d.moved[crate::ownface::WEATHER]);
+    let (x, y, tx) = (x + dx, y + dy, tx + dx);
     let icon = |code: i64, day: bool| {
         let mut c = Canvas::device();
         c.fill(Color::BLACK);
@@ -917,7 +943,7 @@ fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemper
     };
     let values = [true, false].into_iter().flat_map(|day| [0, 2, 63, 73, 45].map(|code| (code, day))).map(|(code, day)| icon(code, day)).collect();
     let color = if d.color == 0 { 0x080808 } else { d.color };
-    Some((ClockPicture { field: field::WEATHER, x: x as usize, y: y as usize, w: SIDE as usize, h: SIDE as usize, values }, ClockTemperature { x: tx, y: y as usize + 5, color }))
+    Some((ClockPicture { field: field::WEATHER, x: x as usize, y: y as usize, w: SIDE as usize, h: SIDE as usize, values }, ClockTemperature { x: tx as usize, y: y as usize + 5, color }))
 }
 
 /// A face of the user for the speaker's memory; its place there is for the caller to set.
@@ -1038,6 +1064,13 @@ impl Line {
             x += w;
         }
         Line { parts, rect, font, color, glow, outline: false }
+    }
+
+    /// left, top, width, height
+    fn place(&self) -> [i32; 4] {
+        let left = self.parts.first().map_or(0.0, |p| p.1);
+        let right = self.parts.last().map_or(0.0, |p| p.1 + p.2);
+        [left as i32, self.rect.y as i32, (right - left).ceil() as i32, self.rect.h as i32]
     }
 
     fn draw(&self, c: &mut Canvas, text: &str, x: f32) {
@@ -1235,6 +1268,30 @@ mod tests {
                             std::fs::write(format!("{dir}/sky{layout:?}{mono}{i}.png"), v.png()).unwrap();
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parts_of_a_face_are_dragged() {
+        use crate::ownface::{Design, Layout};
+        for layout in Layout::ALL {
+            let d = Design { layout, weather: true, ..Default::default() };
+            let before = face_places(&d);
+            let moved = face_places(&Design { moved: [(0, 0), (0, 0), (-3, 4)], ..d });
+            for (a, b) in before.iter().zip(&moved) {
+                let by = if a.0 == crate::ownface::WEATHER { [-3, 4] } else { [0, 0] };
+                assert_eq!([b.1[0] - a.1[0], b.1[1] - a.1[1], b.1[2], b.1[3]], [by[0], by[1], a.1[2], a.1[3]], "{layout:?}");
+            }
+            for far in [(-999, -999), (999, 999), (i16::MIN, i16::MAX)] {
+                let d = Design { moved: [far; 3], ..d };
+                for p in &face_clock(&d, &[Frame::black()], 100).pictures {
+                    assert!(p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{layout:?} {far:?}");
+                }
+                for (_, [x, y, w, h]) in face_places(&d) {
+                    assert!(x >= 0 && y >= 0 && x + w <= WIDTH as i32 && y + h <= HEIGHT as i32, "{layout:?} {far:?}");
+                    assert!(x == 0 || x + w == WIDTH as i32, "it reaches the edge");
                 }
             }
         }
