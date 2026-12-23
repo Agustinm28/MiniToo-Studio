@@ -1244,7 +1244,8 @@ impl Controller {
         for op in [0x09u8, 0x0b, 0x13, 0x76, 0x06, 0x15] {
             self.command_bytes(op, vec![]);
         }
-        self.command_bytes(0xbd, vec![0x2b]);
+        // never without the zero: the speaker then forgets its number in Divoom's service
+        self.command_bytes(0xbd, vec![0x2b, 0x00]);
         self.send_json(json!({"Command": "WhiteNoise/Get"}));
         self.command_bytes(0xbd, vec![0x18]);
     }
