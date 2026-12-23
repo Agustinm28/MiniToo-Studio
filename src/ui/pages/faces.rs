@@ -267,6 +267,13 @@ fn editor(ui: &mut Ui, cx: &mut Cx) {
         if w::checkbox(ui, design.outline, tr!("ownface.outline"), true).clicked() {
             design.outline = !design.outline;
         }
+        if w::checkbox(ui, design.weather, tr!("ownface.weather"), true).clicked() {
+            design.weather = !design.weather;
+        }
+        if design.weather {
+            let city = cx.snap.watchfaces.city.as_ref();
+            w::hint(ui, &city.map_or(tr!("faces.weather_note").to_string(), |city| tr!("faces.weather_ours", city = city)));
+        }
         ui.add_space(6.0);
         w::row(ui, 40.0, 8.0, |ui| {
             if Key::new(tr!("image.send")).icon("send").accent(true).enabled(!own.saving).show(ui).clicked() {

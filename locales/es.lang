@@ -914,6 +914,7 @@ ownface.other = Abrir otra imagen
 ownface.name = Nombre
 ownface.color = Otro color
 ownface.outline = Borde oscuro, para que se lea sobre cualquier fondo
+ownface.weather = Clima, que el parlante mantiene al día
 ownface.save = Guardar
 ownface.cancel = Volver
 ownface.memory = Se escribe en la memoria del parlante solo al enviar.

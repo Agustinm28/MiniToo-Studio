@@ -957,6 +957,7 @@ ownface.other = Открыть другую картинку
 ownface.name = Название
 ownface.color = Другой цвет
 ownface.outline = Тёмный контур, чтобы читалось на любом фоне
+ownface.weather = Погода, колонка обновляет её сама
 ownface.save = Сохранить
 ownface.cancel = Назад
 ownface.memory = Записывается в память колонки только при отправке.

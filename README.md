@@ -42,7 +42,8 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
 - 🕰️ **Faces.** Clocks of Divoom's store, with favorites, written to the speaker's memory. Needs a
   Divoom account (e-mail and password) and a speaker connected once to the phone app. Faces with
   weather get a five-day forecast for the city of the clock. Your own faces need no account: any
-  picture or GIF of the gallery with the time and the date over it, up to five in the speaker.
+  picture or GIF of the gallery with the time, the date and the weather over it, up to five in the
+  speaker.
 - ✏️ **Drawing.** Pixel art at 40×32, 80×64 or 160×128 points: pencil, eraser, fill, colour picker,
   undo, and up to 92 frames with a live preview. Any picture of the gallery opens as a drawing.
 - 🖥️ **Screen mirroring.** Pick a monitor or a window through the desktop portal and stream an

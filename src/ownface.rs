@@ -48,13 +48,16 @@ pub struct Design {
     pub color: u32,
     pub mono: bool,
     pub outline: bool,
+    /// a picture of the weather, which the speaker changes by its forecast
+    #[serde(default)]
+    pub weather: bool,
 }
 
 pub const COLORS: [u32; 8] = [0xffffff, 0xffd23c, 0xff7a3c, 0xff3c5a, 0xff3cac, 0x8c78ff, 0x38c8ff, 0x50e678];
 
 impl Default for Design {
     fn default() -> Self {
-        Design { layout: Layout::Center, color: COLORS[0], mono: false, outline: true }
+        Design { layout: Layout::Center, color: COLORS[0], mono: false, outline: true, weather: false }
     }
 }
 
@@ -74,7 +77,8 @@ impl Saved {
     /// Changes with everything that is seen: the names of the days are pictures too.
     pub fn key(&self, mac: &str) -> String {
         let d = &self.design;
-        format!("{} {:?} {:x} {} {} {} {} {mac}", self.time, d.layout, d.color, d.mono, d.outline, crate::i18n::current().code, crate::i18n::twelve_hours())
+        let weather = if d.weather { "weather and degrees " } else { "" };
+        format!("{} {:?} {:x} {} {} {weather}{} {} {mac}", self.time, d.layout, d.color, d.mono, d.outline, crate::i18n::current().code, crate::i18n::twelve_hours())
     }
 }
 
@@ -155,5 +159,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Vec<Saved>>(&t).unwrap(), [s.clone()]);
         let other = Saved { design: Design { mono: true, ..s.design }, ..s.clone() };
         assert_ne!(s.key("m"), other.key("m"));
+        let old = t.replace(",\"weather\":false", "");
+        assert_ne!(old, t);
+        assert_eq!(serde_json::from_str::<Vec<Saved>>(&old).unwrap(), [s], "saved before there was weather");
     }
 }

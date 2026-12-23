@@ -250,6 +250,23 @@ pub struct SpeakerClock {
     /// of each picture of the background, ms
     pub speed: u32,
     pub pictures: Vec<ClockPicture>,
+    pub temperature: Option<ClockTemperature>,
+}
+
+/// Where the speaker writes the degrees, like «-12°C», in a font of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClockTemperature {
+    pub x: usize,
+    pub y: usize,
+    pub color: u32,
+}
+
+impl ClockTemperature {
+    /// the text goes in the middle
+    pub const W: usize = 52;
+    pub const H: usize = 24;
+    /// The edge of the letters.
+    pub const SHADE: u32 = 0x101010;
 }
 
 /// One changing place of a [`SpeakerClock`], at most 64×64: what the whole screen looks like for
@@ -279,6 +296,10 @@ pub mod clock_field {
     pub const MONTH: u8 = 79;
     /// Sunday first
     pub const WEEKDAY: u8 = 171;
+    /// ten pictures: clear, clouds, rain or storm, snow, fog; then the same at night
+    pub const WEATHER: u8 = 55;
+    /// a text
+    pub const TEMPERATURE: u8 = 32;
 }
 
 /// FNV-1a: the same in every build, unlike the std hasher.
@@ -344,7 +365,7 @@ impl SpeakerClock {
         let mut files = vec![encode_media(&self.background, self.speed, 15, ColorDepth::Rgb565).payload];
         files.extend(self.pictures.iter().map(|p| p.encode()));
         let files: Vec<(String, Vec<u8>)> = files.into_iter().enumerate().map(|(i, f)| (format!("minitoo-{:016x}-{i}", fnv(&f)), f)).collect();
-        let items: Vec<String> = self
+        let mut items: Vec<String> = self
             .pictures
             .iter()
             .zip(&files[1..])
@@ -353,6 +374,10 @@ impl SpeakerClock {
                 format!("{},{},{},{},{},4,1,2,FFFFFF,FF0000,{id},{name}", p.x, p.y, p.w, p.h, p.field)
             })
             .collect();
+        // the speaker updates only the first place of a field. Font 448 has the minus and the degrees
+        items.extend(self.temperature.map(|t| {
+            format!("{},{},{},{},{},3,1,448,{:06X},{:06X},0,", t.x, t.y, ClockTemperature::W, ClockTemperature::H, clock_field::TEMPERATURE, t.color, ClockTemperature::SHADE)
+        }));
         let name = format!("{:016x}", fnv(format!("{}{items:?}", files[0].0).as_bytes()));
         let config = serde_json::json!({
             "Command": "Device/GetClockInfo", "IsAppCommand": 1, "ClockId": self.id, "EffectClockId": 801,

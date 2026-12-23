@@ -948,6 +948,7 @@ ownface.other = Open another picture
 ownface.name = Name
 ownface.color = Another color
 ownface.outline = Dark edge, readable on any background
+ownface.weather = Weather, which the speaker keeps up to date
 ownface.save = Save
 ownface.cancel = Back
 ownface.memory = Written to the speaker's memory only when sent.

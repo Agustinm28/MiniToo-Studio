@@ -8,7 +8,7 @@ use crate::fonts::FontSpec;
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::i18n::tr;
 use crate::settings::Settings;
-use crate::protocol::{clock_field as field, ClockPicture, SpeakerClock};
+use crate::protocol::{clock_field as field, ClockPicture, ClockTemperature, SpeakerClock};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Timelike};
 use std::time::Duration;
 use tiny_skia::PathBuilder;
@@ -282,7 +282,7 @@ impl Clock {
             pictures.extend(line.pictures(&still));
         }
         let background = shortest_period((0..60).map(|s| still(s).to_frame()).collect());
-        SpeakerClock { id: crate::protocol::OWN_CLOCK_ID, background, speed: 1000, pictures }
+        SpeakerClock { id: crate::protocol::OWN_CLOCK_ID, background, speed: 1000, pictures, temperature: None }
     }
 
     // ------------------------------------------------------------------ faces
@@ -877,13 +877,47 @@ fn face_lines(d: &crate::ownface::Design, now: &NaiveDateTime) -> Vec<Line> {
         }
         l
     };
+    // the weather goes above
+    let down = if d.weather { 9.0 } else { 0.0 };
     match d.layout {
-        Layout::Center => vec![line(hours, 46.0, 24.0, false), line(&date, 14.0, 82.0, false)],
+        Layout::Center => vec![line(hours, 46.0, 24.0 + down, false), line(&date, 14.0, 82.0 + down, false)],
         Layout::Corner => vec![line(hours, 30.0, 72.0, true), line(&date, 12.0, 106.0, true)],
         Layout::Top => vec![line(hours, 34.0, 2.0, false), line(&date, 12.0, 42.0, false)],
-        Layout::TimeOnly if twelve => vec![line(hours, 50.0, 28.0, false), line("%p", 14.0, 92.0, false)],
-        Layout::TimeOnly => vec![line(hours, 50.0, 34.0, false)],
+        Layout::TimeOnly if twelve => vec![line(hours, 50.0, 28.0 + down, false), line("%p", 14.0, 92.0 + down, false)],
+        Layout::TimeOnly => vec![line(hours, 50.0, 34.0 + down, false)],
     }
+}
+
+/// The places of the weather on a face of the user: a picture and the degrees next to it.
+fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemperature)> {
+    use crate::ownface::Layout;
+    if !d.weather {
+        return None;
+    }
+    const SIDE: i32 = 36;
+    let ((x, y), tx) = match d.layout {
+        Layout::Center | Layout::TimeOnly => ((36, 2), 74),
+        Layout::Corner => ((118, 6), 64),
+        Layout::Top => ((118, 86), 64),
+    };
+    let icon = |code: i64, day: bool| {
+        let mut c = Canvas::device();
+        c.fill(Color::BLACK);
+        draw_weather_icon(&mut c, x as f32 + 4.0, y as f32 + 3.0, code, day);
+        let drawn = c.to_frame();
+        // half-dark edges would be dirt over a light background
+        let lit = |x: i32, y: i32| (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y) && drawn.pixel(x as usize, y as usize).iter().any(|v| *v > 90);
+        for (py, px) in (y..y + SIDE).flat_map(|py| (x..x + SIDE).map(move |px| (py, px))) {
+            if !lit(px, py) {
+                let edge = d.outline && (-1..=1).any(|dy| (-1..=1).any(|dx| lit(px + dx, py + dy)));
+                c.set_pixel(px, py, if edge { Color::hex(0x101010) } else { Color::BLACK });
+            }
+        }
+        c.to_frame()
+    };
+    let values = [true, false].into_iter().flat_map(|day| [0, 2, 63, 73, 45].map(|code| (code, day))).map(|(code, day)| icon(code, day)).collect();
+    let color = if d.color == 0 { 0x080808 } else { d.color };
+    Some((ClockPicture { field: field::WEATHER, x: x as usize, y: y as usize, w: SIDE as usize, h: SIDE as usize, values }, ClockTemperature { x: tx, y: y as usize + 5, color }))
 }
 
 /// A face of the user for the speaker's memory; its place there is for the caller to set.
@@ -902,7 +936,8 @@ pub fn face_clock(d: &crate::ownface::Design, frames: &[Frame], speed: u32) -> S
         c.fill(Color::BLACK);
         c
     };
-    SpeakerClock { id: 0, background, speed, pictures: lines.iter().flat_map(|l| l.pictures(&empty)).collect() }
+    let (sky, temperature) = face_weather(d).unzip();
+    SpeakerClock { id: 0, background, speed, pictures: lines.iter().flat_map(|l| l.pictures(&empty)).chain(sky).collect(), temperature }
 }
 
 /// What the speaker will show at `now`.
@@ -911,15 +946,21 @@ pub fn face_frames(d: &crate::ownface::Design, frames: &[Frame], now: &NaiveDate
     let mut top = Canvas::device();
     top.fill(Color::BLACK);
     let clear = top.to_frame();
-    for l in &lines {
+    lines.iter().for_each(|l| l.fixed(&mut top, 1));
+    let (sky, temperature) = face_weather(d).unzip();
+    if let Some(t) = temperature {
+        // an example, in the likeness of the speaker's font
+        let place = r(t.x as f32, t.y as f32, ClockTemperature::W as f32, ClockTemperature::H as f32);
+        let mut l = Line::new(now, "23°C", place, FontSpec { px: 20.0, bold: true, mono: true, aa: false }, Color::hex(t.color), false, false);
+        l.outline = true;
         l.fixed(&mut top, 1);
-        for p in l.pictures(&|_| Canvas::from_frame(&clear)) {
-            let v = &p.values[field_value(p.field, now)];
-            for (y, x) in (p.y..p.y + p.h).flat_map(|y| (p.x..p.x + p.w).map(move |x| (y, x))) {
-                let [r, g, b] = v.pixel(x, y);
-                if [r, g, b] != [0; 3] {
-                    top.set_pixel(x as i32, y as i32, Color::rgb(r, g, b));
-                }
+    }
+    for p in lines.iter().flat_map(|l| l.pictures(&|_| Canvas::from_frame(&clear))).chain(sky) {
+        let v = &p.values[field_value(p.field, now)];
+        for (y, x) in (p.y..p.y + p.h).flat_map(|y| (p.x..p.x + p.w).map(move |x| (y, x))) {
+            let [r, g, b] = v.pixel(x, y);
+            if [r, g, b] != [0; 3] {
+                top.set_pixel(x as i32, y as i32, Color::rgb(r, g, b));
             }
         }
     }
@@ -944,6 +985,8 @@ fn field_value(f: u8, t: &NaiveDateTime) -> usize {
         field::AM_PM => t.hour() / 12,
         field::MONTH => t.month0(),
         field::WEEKDAY => t.weekday().num_days_from_sunday(),
+        // an example, the sun and a cloud
+        field::WEATHER => 1,
         _ => 0,
     }) as usize
 }
@@ -1167,10 +1210,17 @@ mod tests {
         use crate::ownface::{Design, Layout};
         let bg: Vec<Frame> = [Frame::solid(200, 40, 40), Frame::solid(40, 80, 200)].into();
         for layout in Layout::ALL {
-            for (mono, outline) in [(false, true), (true, false)] {
-                let d = Design { layout, mono, outline, ..Default::default() };
+            for (mono, outline, weather) in [(false, true, false), (true, false, false), (false, true, true), (true, false, true)] {
+                let d = Design { layout, mono, outline, weather, ..Default::default() };
                 let own = face_clock(&d, &bg, 100);
                 assert_eq!((own.background.len(), own.speed), (2, 100));
+                assert_eq!(own.pictures.iter().any(|p| p.field == field::WEATHER && p.values.len() == 10), weather);
+                let items = own.encode(0).config["ItemList"].to_string();
+                assert_eq!(items.contains(",52,24,32,3,1,448,FFFFFF,101010,0,"), weather);
+                if let Some(t) = own.temperature {
+                    let over = |p: &&ClockPicture| t.x < p.x + p.w && p.x < t.x + ClockTemperature::W && t.y < p.y + p.h && p.y < t.y + ClockTemperature::H;
+                    assert_eq!(own.pictures.iter().find(over), None, "{layout:?}");
+                }
                 for p in &own.pictures {
                     assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{layout:?}: {} {},{} {}x{}", p.field, p.x, p.y, p.w, p.h);
                     assert_eq!(p.values[p.values.len() - 1].pixel(p.x, p.y), [0; 3], "the background shows in the corner");
@@ -1179,7 +1229,12 @@ mod tests {
                 assert_eq!(f.pixel(0, 127), [40, 80, 200]);
                 assert!((0..128).any(|y| (0..160).any(|x| f.pixel(x, y) == [255; 3])));
                 if let Ok(dir) = std::env::var("CLOCK_PNG") {
-                    std::fs::write(format!("{dir}/face{layout:?}{mono}.png"), f.png()).unwrap();
+                    std::fs::write(format!("{dir}/face{layout:?}{mono}{weather}.png"), f.png()).unwrap();
+                    if let Some(p) = own.pictures.iter().find(|p| p.field == field::WEATHER) {
+                        for (i, v) in p.values.iter().enumerate() {
+                            std::fs::write(format!("{dir}/sky{layout:?}{mono}{i}.png"), v.png()).unwrap();
+                        }
+                    }
                 }
             }
         }
