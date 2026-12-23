@@ -33,21 +33,19 @@ pub enum UiExit {
     Quit,
 }
 
-pub const PAGE_COUNT: usize = 13;
-pub const IMAGE_PAGE: usize = 0;
+pub const PAGE_COUNT: usize = 11;
+/// the user's own faces, where the app starts
+pub const FACES_PAGE: usize = 0;
 pub const SCREEN_PAGE: usize = 1;
 pub const MODES_PAGE: usize = 2;
 pub const CLAUDE_PAGE: usize = 3;
 pub const DEVICE_PAGE: usize = 4;
 pub const SETTINGS_PAGE: usize = 5;
 pub const COMMUNITY_PAGE: usize = 6;
-pub const DESIGN_PAGE: usize = 7;
-/// the user's own faces, where the app starts
-pub const FACES_PAGE: usize = 8;
-pub const STUDIO_PAGE: usize = 9;
-pub const STORE_PAGE: usize = 10;
-pub const FAVORITES_PAGE: usize = 11;
-pub const RULES_PAGE: usize = 12;
+pub const RULES_PAGE: usize = 7;
+pub const STUDIO_PAGE: usize = 8;
+pub const STORE_PAGE: usize = 9;
+pub const FAVORITES_PAGE: usize = 10;
 /// Sizes include the drawn title bar, so the columns below it keep 860 / 700 px.
 pub const WINDOW_SIZE: Vec2 = vec2(1340.0, 860.0 + titlebar::HEIGHT);
 pub const MIN_SIZE: Vec2 = vec2(1080.0, 700.0 + titlebar::HEIGHT);
@@ -406,8 +404,8 @@ impl eframe::App for StudioApp {
         let (dropped, hovering) = ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
         let paths: Vec<PathBuf> = dropped.into_iter().map(|f| f.path().to_path_buf()).collect();
         if !paths.is_empty() {
-            self.core.send(Command::AddPaths(paths));
-            self.set_page(IMAGE_PAGE);
+            self.pages.dropped(&ctx, &self.core, paths);
+            self.set_page(FACES_PAGE);
         }
 
         let width = ctx.content_rect().width();

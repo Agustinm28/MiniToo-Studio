@@ -28,7 +28,7 @@ pub const VIEWS: [View; 5] = [
         title: "nav.faces",
         sub: "nav.faces_sub",
         icon: "clock",
-        pages: &[ui::FACES_PAGE, ui::STUDIO_PAGE, ui::STORE_PAGE, ui::COMMUNITY_PAGE, ui::FAVORITES_PAGE, ui::IMAGE_PAGE, ui::DESIGN_PAGE],
+        pages: &[ui::FACES_PAGE, ui::STUDIO_PAGE, ui::STORE_PAGE, ui::COMMUNITY_PAGE, ui::FAVORITES_PAGE],
     },
     View { title: "nav.modes", sub: "nav.modes_sub", icon: "modes", pages: &[ui::MODES_PAGE, ui::SCREEN_PAGE] },
     View { title: "nav.device", sub: "nav.device_sub", icon: "device", pages: &[ui::DEVICE_PAGE] },
@@ -43,7 +43,7 @@ pub fn view_of(page: usize) -> usize {
 /// The view of what is on the speaker.
 fn active_view(snap: &Snapshot) -> Option<usize> {
     let page = match snap.mode {
-        DisplayMode::Image => ui::IMAGE_PAGE,
+        DisplayMode::Image => ui::FACES_PAGE,
         DisplayMode::Screen => ui::SCREEN_PAGE,
         DisplayMode::Live if snap.live_on_device.is_some_and(|id| STUDIO.contains(&id)) => ui::STUDIO_PAGE,
         DisplayMode::Live => ui::MODES_PAGE,

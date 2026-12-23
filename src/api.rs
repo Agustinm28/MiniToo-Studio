@@ -108,21 +108,6 @@ pub struct Anim {
 
 // ---------------------------------------------------------------------- image page
 
-/// The open source image (decoded), for the editor canvas.
-#[derive(Clone, Debug)]
-pub struct SourceImage {
-    pub path: PathBuf,
-    pub name: String,
-    /// original size
-    pub width: u32,
-    pub height: u32,
-    /// display frames: the original frames, downscaled to at most ~1024 px for the editor
-    pub frames: Arc<Vec<Arc<image::RgbaImage>>>,
-    pub delays: Arc<Vec<u32>>,
-    /// gallery id (SHA-1 prefix)
-    pub id: String,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GalleryItemView {
     pub id: String,
@@ -133,6 +118,11 @@ pub struct GalleryItemView {
     pub frames: u32,
     pub sent: u32,
     pub favorite: bool,
+    /// it opens with its layers
+    pub work: bool,
+    /// the speaker draws the time over it
+    pub clock: bool,
+    pub settings: Option<crate::gallery::ItemSettings>,
     /// 160×128 thumbnail "as on the device"; `None` while it is being rendered
     pub thumb: Option<Frame>,
 }
@@ -154,14 +144,14 @@ pub enum GalleryFilter {
 
 #[derive(Clone, Debug, Default)]
 pub struct ImageState {
-    pub source: Option<SourceImage>,
-    pub fit: Fit,
-    pub pixel_art: bool,
-    pub crop: NRect,
-    /// "Так будет на колонке"
-    pub preview: Anim,
-    /// frame count of the source (for the >92 warning)
-    pub source_frames: usize,
+    /// where the works with layers are
+    pub dir: PathBuf,
+    /// the one of the gallery sent last
+    pub shown: Option<String>,
+    /// those with a clock that have a place in the speaker's memory, and their number there
+    pub slots: Vec<(String, i64)>,
+    /// works written to the disk since the start, and those that could not be
+    pub saves: [u32; 2],
     pub gallery: Arc<Vec<GalleryItemView>>,
     pub folder: Option<PathBuf>,
     pub folder_items: Arc<Vec<FolderItemView>>,
@@ -455,7 +445,6 @@ pub struct Snapshot {
     pub image: ImageState,
     pub community: Arc<crate::community::View>,
     pub watchfaces: Arc<crate::watchfaces::View>,
-    pub own_faces: Arc<crate::ownface::View>,
     pub screen: ScreenState,
     pub modes: Vec<ModeInfo>,
     pub rotation: RotationState,
@@ -911,22 +900,16 @@ pub enum Command {
     SetDateFormat(String),
 
     // ---- image + gallery
-    OpenFiles(Vec<PathBuf>),
-    /// drop: add all (folders: top-level files); a single file is opened as well
+    /// all of them (folders: top-level files) to the gallery
     AddPaths(Vec<PathBuf>),
-    SetFit(Fit),
-    SetPixelArt(bool),
-    SetCrop(NRect),
-    ResetCrop,
-    SendImage,
-    GalleryOpen(String),
+    /// a work to the gallery with this id, in place of what it was opened from; and to the speaker
+    WorkSave { id: String, work: Box<crate::layers::Work>, send: bool },
     GallerySend(String),
     GalleryFavorite(String, bool),
     GalleryRemove(String),
     GalleryFilter(GalleryFilter),
     SetFolder(Option<PathBuf>),
     RescanFolder,
-    FolderOpen(PathBuf),
     FolderSend(PathBuf),
 
     // ---- community
@@ -938,15 +921,6 @@ pub enum Command {
     /// a work to the gallery and, with `true`, to the speaker
     CommunityGet(i64, bool),
     // ---- faces of Divoom's store
-    /// a new face of the user over the open picture, or over one of the gallery
-    OwnFaceNew(Option<String>),
-    OwnFaceEdit(u8),
-    /// name and look of the face on the editor
-    OwnFaceChange(String, crate::ownface::Design),
-    OwnFaceSave { send: bool },
-    OwnFaceCancel,
-    OwnFaceShow(u8),
-    OwnFaceRemove(u8),
     FacesSignIn { email: String, password: crate::watchfaces::Secret },
     FacesSignOut,
     /// the categories, and the faces of the first one
@@ -955,9 +929,6 @@ pub enum Command {
     FacesMore,
     FaceShow(i64),
     FaceFavorite(i64, bool),
-    /// A drawing to the gallery, in place of the one it was when it keeps the name; and to the
-    /// speaker.
-    DesignSave { png: std::sync::Arc<[u8]>, name: String, replaces: Option<String>, send: bool },
 
     // ---- screen
     /// open the portal dialog (forget the remembered source)

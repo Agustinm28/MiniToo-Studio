@@ -33,19 +33,18 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
 ## Features
 
 - 🖼️ **Pictures and GIFs.** PNG, JPEG, GIF, WebP, APNG, BMP, TIFF, SVG and JPEG XL (AVIF and HEIC
-  through ImageMagick, if installed). Crop with a draggable 5:4 frame, fit or stretch, pixel-art
-  mode with nearest-neighbour scaling. Everything you send lands in a local gallery with
-  favourites.
+  through ImageMagick, if installed), straight to a local gallery with favourites or to the editor.
+- ✏️ **Editor with layers.** Pictures and GIFs to move and zoom, texts in any font of the system,
+  and pixel drawings at 40×32, 80×64 or 160×128 points (pencil, eraser, fill, colour picker, lines and shapes, up to
+  92 frames), one over the other. The time, the date and the weather are layers too, and the
+  speaker keeps them up to date by itself; it holds five of those faces, and the next one takes the
+  place of the one shown longest ago. Everything opens again with its layers.
 - 🌐 **Community.** Search and browse the works of the Divoom community without an account, always
   with their author, and send one to the speaker or keep it in the gallery. The service is not
   official and may change; encrypted works are left out.
 - 🕰️ **Faces.** Clocks of Divoom's store, with favorites, written to the speaker's memory. Needs a
   Divoom account (e-mail and password) and a speaker connected once to the phone app. Faces with
-  weather get a five-day forecast for the city of the clock. Your own faces need no account: any
-  picture or GIF of the gallery with the time, the date and the weather over it, dragged and resized with
-  the mouse, in any font of the system; up to five in the speaker.
-- ✏️ **Drawing.** Pixel art at 40×32, 80×64 or 160×128 points: pencil, eraser, fill, colour picker,
-  undo, and up to 92 frames with a live preview. Any picture of the gallery opens as a drawing.
+  weather get a five-day forecast for the city of the clock.
 - 🖥️ **Screen mirroring.** Pick a monitor or a window through the desktop portal and stream an
   area of it at up to 20 fps. The choice is remembered, so the dialog shows up only once.
 - ⏱️ **Live modes** that draw themselves and keep the speaker up to date:
@@ -223,7 +222,8 @@ src/
   api.rs        core ↔ UI contract: an immutable Snapshot plus Commands
   live/         live modes on top of a shared LiveMode contract
   watchfaces.rs clock faces of Divoom's store
-  ownface.rs    clock faces made by the user
+  layers.rs     works of the editor: layers, undo, files
+  ownface.rs    faces with the time over them, in the speaker's memory
   faces.rs      Claude scenes, drawn pixel by pixel on a 40×32 grid
   platform/     screen capture (portal + PipeWire), notifications, lock, BlueZ, tray, icons
   ui/           the egui interface

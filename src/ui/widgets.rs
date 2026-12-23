@@ -605,7 +605,7 @@ impl<'a> Key<'a> {
     }
 }
 
-/// TabBar of keys with equal widths; returns the clicked index.
+/// TabBar of keys with equal widths, if they fit; returns the clicked index.
 pub fn tabs(ui: &mut Ui, items: &[(&str, Option<&str>)], current: usize) -> Option<usize> {
     let make = |i: usize| {
         let (t, icon) = items[i];
@@ -615,14 +615,20 @@ pub fn tabs(ui: &mut Ui, items: &[(&str, Option<&str>)], current: usize) -> Opti
         }
         k
     };
-    let widest = (0..items.len()).map(|i| make(i).size(ui).x).fold(0.0, f32::max);
-    let n = items.len() as f32;
-    let (rect, _) = ui.allocate_exact_size(vec2(widest * n + 4.0 * (n - 1.0).max(0.0), 33.0), Sense::hover());
+    let mut widths: Vec<f32> = (0..items.len()).map(|i| make(i).size(ui).x).collect();
+    let widest = widths.iter().copied().fold(0.0, f32::max);
+    let gaps = 4.0 * (items.len() as f32 - 1.0).max(0.0);
+    if widest * items.len() as f32 + gaps <= ui.available_width() {
+        widths.fill(widest);
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + gaps, 33.0), Sense::hover());
+    let mut x = rect.left();
     let mut clicked = None;
     for i in 0..items.len() {
         let on = i == current;
-        let r = Rect::from_min_size(pos2(rect.left() + i as f32 * (widest + 4.0), rect.top()), vec2(widest, 33.0));
-        if make(i).width(widest).accent(on).checked(on).show_at(ui, r).clicked() && !on {
+        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[i], 33.0));
+        x += widths[i] + 4.0;
+        if make(i).width(widths[i]).accent(on).checked(on).show_at(ui, r).clicked() && !on {
             clicked = Some(i);
         }
     }

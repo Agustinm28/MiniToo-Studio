@@ -845,7 +845,8 @@ fn rule_values(ui: &mut Ui, rule: &AppRule, new: &mut AppRule, power: bool) {
 /// What a rule shows: a mode or a picture of the gallery.
 fn rule_view(ui: &mut Ui, cx: &mut Cx, rule: &AppRule, new: &mut AppRule) {
     let modes = &cx.snap.modes;
-    let gallery = &cx.snap.image.gallery;
+    // the time of a clock stands still in a picture
+    let gallery: Vec<_> = cx.snap.image.gallery.iter().filter(|g| !g.clock).collect();
     let mut titles: Vec<&str> = std::iter::once(tr!("modes.rules.keep_view")).chain(modes.iter().map(|m| m.title).chain(gallery.iter().map(|g| g.name.as_str()))).collect();
     let gone = titles.len();
     titles.push(tr!("modes.rules.image_gone"));

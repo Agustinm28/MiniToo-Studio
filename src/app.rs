@@ -44,7 +44,6 @@ pub enum TimerKind {
     RotationTick,
     ScreenTick,
     ScreenPreview,
-    PendingRender,
     GallerySave,
     ClaudeExpire,
     Battery,
@@ -106,22 +105,6 @@ impl SoundRoute {
     const SETTLE: u8 = 3;
 }
 
-/// What to do once an image finished loading.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AfterLoad {
-    Nothing,
-    Send(Option<Fit>),
-    /// the background of a new face
-    Face,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RenderKey {
-    fit: Fit,
-    pixel_art: bool,
-    crop: NRect,
-}
-
 pub enum Msg {
     Cmd(Command),
     Http(http::Request, oneshot::Sender<Response>),
@@ -151,11 +134,11 @@ pub enum Msg {
     /// the number of the listing it belongs to
     Community(u64, community::Event),
     Watchfaces(u64, watchfaces::Event),
-    /// the background is on the disk; send the face to the speaker?
-    OwnFaceSaved(ownface::Saved, bool, Result<(), String>),
+    /// a work is on the disk: what it was made from and whether it goes to the speaker
+    WorkSaved(Option<String>, bool, Result<crate::gallery::NewWork, String>),
     SpeakerWeather(Result<crate::live::clock::SpeakerWeather, String>),
-    ImageLoaded { req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, then: AfterLoad },
-    Rendered { req: u64, key: RenderKey, frames: Vec<Frame>, speed: u32, send: bool },
+    ImageLoaded { req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, fit: Option<Fit> },
+    Rendered { req: u64, id: String, settings: ItemSettings, frames: Vec<Frame>, speed: u32 },
     PortalRestart(Result<(), String>),
     PortalCheck(Vec<String>),
     Tray(tray::TrayAction),
@@ -169,14 +152,6 @@ pub struct StartOptions {
     pub debug: bool,
     pub with_tray: bool,
     pub screenshot: bool,
-}
-
-struct ImageDoc {
-    anim: Arc<Animation>,
-    path: PathBuf,
-    name: String,
-    id: String,
-    source: SourceImage,
 }
 
 struct Faces {
@@ -295,14 +270,9 @@ pub struct Controller {
     hooks: claude::HooksState,
 
     // image + gallery
-    image: Option<ImageDoc>,
-    fit: Fit,
-    pixel_art: bool,
-    crop: NRect,
-    preview: Anim,
-    preview_key: Option<RenderKey>,
+    /// the one of the gallery on the speaker
+    image: Option<String>,
     image_req: u64,
-    render_req: u64,
     image_error: Option<String>,
     http: reqwest::Client,
     community: Arc<community::View>,
@@ -315,12 +285,11 @@ pub struct Controller {
     watchface: Option<(i64, String, Option<Frame>)>,
     /// the speaker already got the files of this face
     watchface_tried: bool,
-    own_faces: Vec<ownface::Saved>,
-    own_faces_view: Arc<ownface::View>,
-    /// [`ownface::Saved::key`] of what is being written to the speaker
+    /// where the faces of the user are in the speaker's memory
+    slots: Vec<ownface::Slot>,
+    /// [`ownface::key`] of what is being written to the speaker
     own_face_key: String,
-    /// the picture being rendered is for a face, not for the speaker
-    image_for_face: bool,
+    saves: [u32; 2],
     /// downloads of the current listing
     community_task: Option<tokio::task::JoinHandle<()>>,
     gallery: Gallery,
@@ -590,13 +559,7 @@ impl Controller {
             hooks_message: None,
             hooks: claude::HooksState::Missing,
             image: None,
-            fit: Fit::from_i64(settings.int("image/fitMode", 0)),
-            pixel_art: false,
-            crop: NRect::FULL,
-            preview: Anim::default(),
-            preview_key: None,
             image_req: 0,
-            render_req: 0,
             image_error: None,
             http,
             community: Arc::new(community::View { fit: Fit::from_i64(settings.int_in("community/fit", 0, 0, 2)), ..Default::default() }),
@@ -610,10 +573,9 @@ impl Controller {
             speaker_id: None,
             watchface: None,
             watchface_tried: false,
-            own_faces_view: Arc::default(),
-            own_faces: serde_json::from_str(&settings.string("faces/own", "")).unwrap_or_default(),
+            slots: serde_json::from_str(&settings.string("faces/slots", "")).unwrap_or_default(),
             own_face_key: String::new(),
-            image_for_face: false,
+            saves: [0; 2],
             community_task: None,
             gallery,
             gallery_view: Arc::new(Vec::new()),
@@ -741,7 +703,8 @@ impl Controller {
     // ------------------------------------------------------------------ startup (§14.3)
 
     async fn startup(&mut self) {
-        self.own_faces_load();
+        crate::layers::clean(self.gallery.dir());
+        self.import_old_works();
         // device link
         self.worker.start();
         // HTTP
@@ -790,14 +753,9 @@ impl Controller {
         self.load_faces();
         self.request_missing_thumbs();
         self.screen.stale = capture::stale_portal_units();
-        // the last picture, Claude mode, live mode / rotation
+        // the picture asked for, Claude mode, live mode / rotation
         if let Some(p) = self.opts.image.clone() {
-            self.open_image(p, AfterLoad::Nothing);
-        } else if let Some(last) = self.settings.opt_string("image/last") {
-            let p = PathBuf::from(last);
-            if p.exists() {
-                self.open_image(p, AfterLoad::Nothing);
-            }
+            self.command(Command::AddPaths(vec![p]));
         }
         if self.settings.bool("claude/modeOnStart", false) {
             self.set_claude_mode(true);
@@ -806,11 +764,7 @@ impl Controller {
         let view = self.system_rule("start").filter(|r| r.mode != AppRule::KEEP_VIEW);
         if let Some(rule) = view {
             match rule.image() {
-                Some(id) => {
-                    if let Some(p) = self.gallery.file_path(id) {
-                        self.open_image(p, AfterLoad::Send(None));
-                    }
-                }
+                Some(id) => self.gallery_send(id),
                 None => self.show_live(&rule.mode),
             }
         } else if self.settings.bool("live/rotationOnStart", false) && self.rotation.count() > 0 {
@@ -973,7 +927,7 @@ impl Controller {
                 }
             }
             Msg::Community(serial, ev) => self.community_event(serial, ev),
-            Msg::OwnFaceSaved(s, send, r) => self.own_face_saved(s, send, r),
+            Msg::WorkSaved(from, send, r) => self.work_saved(from, send, r),
             Msg::Watchfaces(serial, ev) => self.watchfaces_event(serial, ev),
             Msg::SpeakerWeather(r) => {
                 let again = match r {
@@ -988,8 +942,8 @@ impl Controller {
                 };
                 self.start_timer(TimerKind::Weather, again * 60_000);
             }
-            Msg::ImageLoaded { req, path, result, then } => self.image_loaded(req, path, result, then),
-            Msg::Rendered { req, key, frames, speed, send } => self.rendered(req, key, frames, speed, send),
+            Msg::ImageLoaded { req, path, result, fit } => self.image_loaded(req, path, result, fit),
+            Msg::Rendered { req, id, settings, frames, speed } => self.rendered(req, id, settings, frames, speed),
             Msg::PortalRestart(r) => {
                 match r {
                     Ok(()) => self.screen.error = None,
@@ -1063,7 +1017,6 @@ impl Controller {
                     self.start_timer(TimerKind::ScreenPreview, 100);
                 }
             }
-            TimerKind::PendingRender => self.render_pending(false),
             TimerKind::GallerySave => {
                 self.gallery.flush();
                 self.gallery_changed = true;
@@ -2615,20 +2568,18 @@ impl Controller {
 
     // ------------------------------------------------------------------ image (§6)
 
-    fn open_image(&mut self, path: PathBuf, then: AfterLoad) {
+    /// Shows a picture; `fit` in place of what the gallery knows of it.
+    fn send_file(&mut self, path: PathBuf, fit: Option<Fit>) {
         self.image_req += 1;
         let req = self.image_req;
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let p = path.clone();
-            let result = tokio::task::spawn_blocking(move || media::load(&p, media::MAX_LOAD_FRAMES).map(Arc::new))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            let _ = tx.send(Msg::ImageLoaded { req, path, result, then });
+        self.rt.spawn_blocking(move || {
+            let result = media::load(&path, media::MAX_LOAD_FRAMES).map(Arc::new);
+            let _ = tx.send(Msg::ImageLoaded { req, path, result, fit });
         });
     }
 
-    fn image_loaded(&mut self, req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, then: AfterLoad) {
+    fn image_loaded(&mut self, req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, fit: Option<Fit>) {
         if req != self.image_req {
             return;
         }
@@ -2642,167 +2593,120 @@ impl Controller {
             }
         };
         self.image_error = None;
-        let abs = std::fs::canonicalize(&path).unwrap_or(path);
-        self.settings.set_string("image/last", &abs.to_string_lossy());
-        // every opened picture goes to the gallery; a known one comes back with its settings
-        let id = self.gallery.add(&abs, Some((anim.width, anim.height, anim.frames.len() as u32))).unwrap_or_default();
-        self.gallery_changed = true;
-        self.schedule_gallery_save();
-        let known = self.gallery.entry(&id).cloned();
-        let name = known.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        if let Some(s) = known.as_ref().and_then(|e| e.settings) {
-            self.pixel_art = s.pixel_art;
-            self.crop = s.crop;
-            if self.fit != s.fit {
-                self.fit = s.fit;
-                self.settings.set_int("image/fitMode", s.fit as i64);
-            }
-        } else {
-            self.pixel_art = media::auto_pixel_art(anim.width, anim.height);
-            self.crop = media::default_crop(anim.width, anim.height);
-        }
-        let display: Vec<Arc<image::RgbaImage>> = anim.frames.iter().map(|f| media::display_copy(f, 1024)).collect();
-        let source = SourceImage {
-            path: abs.clone(),
-            name: name.clone(),
-            width: anim.width,
-            height: anim.height,
-            frames: Arc::new(display),
-            delays: Arc::new(anim.delays.clone()),
-            id: id.clone(),
-        };
-        self.image = Some(ImageDoc { anim, path: abs, name, id, source });
-        self.preview_key = None;
-        match then {
-            AfterLoad::Nothing => self.render_pending(false),
-            AfterLoad::Send(fit) => {
-                if let Some(f) = fit {
-                    self.set_fit(f);
-                }
-                self.send_image();
-            }
-            AfterLoad::Face => self.image_as_face(),
-        }
-    }
-
-    fn render_key(&self) -> RenderKey {
-        RenderKey { fit: self.fit, pixel_art: self.pixel_art, crop: self.crop }
-    }
-
-    fn schedule_pending(&mut self) {
-        self.start_timer(TimerKind::PendingRender, 60);
-    }
-
-    /// Renders the device frames for the current settings in the blocking pool.
-    fn render_pending(&mut self, send: bool) {
-        let Some(doc) = &self.image else { return };
-        let key = self.render_key();
-        if send && self.preview_key == Some(key) && !self.preview.frames.is_empty() {
-            let frames = self.preview.frames.as_ref().clone();
-            let speed = self.preview.speed;
-            self.do_send(frames, speed);
-            return;
-        }
-        self.render_req += 1;
-        let req = self.render_req;
-        let anim = doc.anim.clone();
+        // every picture shown goes to the gallery; a known one comes back with its settings
+        let id = self.gallery.add(&path, Some((anim.width, anim.height, anim.frames.len() as u32))).unwrap_or_default();
+        let mut settings = self.gallery.entry(&id).and_then(|e| e.settings).unwrap_or(ItemSettings::of(anim.width, anim.height));
+        settings.fit = fit.unwrap_or(settings.fit);
         let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let r = tokio::task::spawn_blocking(move || media::device_frames(&anim, key.crop, key.fit, key.pixel_art)).await;
-            if let Ok((frames, speed)) = r {
-                let _ = tx.send(Msg::Rendered { req, key, frames, speed, send });
-            }
+        self.rt.spawn_blocking(move || {
+            let (frames, speed) = media::device_frames(&anim, settings.crop, settings.fit, settings.pixel_art);
+            let _ = tx.send(Msg::Rendered { req, id, settings, frames, speed });
         });
     }
 
-    fn rendered(&mut self, req: u64, key: RenderKey, frames: Vec<Frame>, speed: u32, send: bool) {
-        if req != self.render_req || self.image.is_none() {
+    fn rendered(&mut self, req: u64, id: String, settings: ItemSettings, frames: Vec<Frame>, speed: u32) {
+        if req != self.image_req {
             return;
         }
-        self.preview = Anim { frames: Arc::new(frames.clone()), speed, revision: self.preview.revision + 1 };
-        self.preview_key = Some(key);
-        if let Some(doc) = &self.image {
-            if !doc.id.is_empty() {
-                let id = doc.id.clone();
-                self.gallery.update(&id, ItemSettings { fit: key.fit, pixel_art: key.pixel_art, crop: key.crop }, frames.first().cloned());
-                self.gallery_changed = true;
-                self.schedule_gallery_save();
+        self.gallery.update(&id, settings, frames.first().cloned());
+        self.set_streaming(false);
+        self.interrupted = false;
+        self.last_manual = Some(Content::new(frames.clone(), speed));
+        self.set_mode(DisplayMode::Image);
+        let name = self.gallery.entry(&id).map(|e| e.name.clone()).unwrap_or_default();
+        self.add_log(trn!("log.sending", frames.len(), name = name));
+        let level = self.zstd_level();
+        self.submit(frames, speed, level, ColorDepth::Full, false);
+        self.gallery.mark_sent(&id);
+        self.image = Some(id);
+        self.gallery_changed = true;
+        self.schedule_gallery_save();
+    }
+
+    fn gallery_send(&mut self, id: &str) {
+        match (self.gallery.entry(id), self.gallery.file_path(id)) {
+            (Some(e), _) if !e.live.is_empty() => self.own_face_show(id),
+            (_, Some(p)) => self.send_file(p, None),
+            _ => {}
+        }
+    }
+
+    fn work_save(&mut self, work: crate::layers::Work, id: String, send: bool) {
+        let (tx, dir) = (self.tx.clone(), self.gallery.dir().to_path_buf());
+        self.rt.spawn_blocking(move || {
+            let r = work.pack(&dir, id);
+            let _ = tx.send(Msg::WorkSaved(work.saved, send, r));
+        });
+    }
+
+    fn work_saved(&mut self, from: Option<String>, send: bool, r: Result<crate::gallery::NewWork, String>) {
+        let id = r.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+        if let Err(e) = r.and_then(|w| self.gallery.put_work(w, from.as_deref())) {
+            self.add_log(e.clone());
+            self.image_error = Some(e);
+            self.saves[1] += 1;
+            return;
+        }
+        self.saves[0] += 1;
+        self.image_error = None;
+        if let Some(old) = from.filter(|old| *old != id) {
+            // what showed the picture goes on with the work
+            let (before, now) = (format!("image:{old}"), format!("image:{id}"));
+            let mut rules = self.app_rules.iter_mut().filter(|r| r.mode == before).peekable();
+            if rules.peek().is_some() {
+                rules.for_each(|r| r.mode = now.clone());
+                self.app_rules_changed();
             }
         }
-        if send && key == self.render_key() {
-            self.do_send(frames, speed);
+        self.gallery_changed = true;
+        self.schedule_gallery_save();
+        if send {
+            self.gallery_send(&id);
         }
+    }
+
+    /// Once: the faces and the drawing that the first versions kept elsewhere, to the gallery.
+    fn import_old_works(&mut self) {
+        use crate::layers::{Kind, Layer, Source, Work, new_id, png};
+        if self.settings.opt_string("faces/slots").is_some() {
+            return;
+        }
+        let dir = self.gallery.dir().to_path_buf();
+        let old: Vec<ownface::old::Saved> = serde_json::from_str(&self.settings.string("faces/own", "")).unwrap_or_default();
+        for s in old {
+            let Some((frames, speed)) = s.background() else { continue };
+            let packed = png(&frames, speed).and_then(|p| Source::add(&dir, &format!("{}.png", community::clean(&s.name)), &p)).and_then(|src| {
+                let mut w = Work::new(s.name.clone());
+                let kinds = std::iter::once(src.layer()).chain(s.live().into_iter().map(Kind::Live));
+                w.now.layers = kinds.zip(1..).map(|(kind, id)| Layer { id, visible: true, kind }).collect();
+                w.pack(&dir, new_id())
+            });
+            if let Err(e) = packed.and_then(|w| self.gallery.put_work(w, None)) {
+                self.add_log(e); // the old file stays
+            }
+        }
+        let (drawing, info) = (crate::settings::data_dir().join("design.png"), crate::settings::data_dir().join("design.json"));
+        let info: Value = std::fs::read_to_string(info).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if info["changed"] == true {
+            let name = info["name"].as_str().unwrap_or("MiniToo");
+            let read = std::fs::read(&drawing).map_err(|e| e.to_string()).and_then(|b| Source::add(&dir, "design.png", &b));
+            let packed = read.and_then(|src| {
+                let mut w = Work::new(name.to_string());
+                w.now.layers = vec![Layer { id: 1, visible: true, kind: src.layer() }];
+                w.pack(&dir, new_id())
+            });
+            if let Err(e) = packed.and_then(|w| self.gallery.put_work(w, None)) {
+                self.add_log(e);
+            }
+        }
+        self.gallery_changed = true;
+        self.schedule_gallery_save();
+        self.slots_changed();
     }
 
     fn schedule_gallery_save(&mut self) {
         if self.gallery.is_dirty() {
             self.start_timer(TimerKind::GallerySave, 700);
-        }
-    }
-
-    fn set_fit(&mut self, f: Fit) {
-        if f == self.fit {
-            return;
-        }
-        self.fit = f;
-        self.settings.set_int("image/fitMode", f as i64);
-        self.schedule_pending();
-    }
-
-    fn send_image(&mut self) {
-        if self.image.is_none() {
-            return;
-        }
-        self.image_for_face = false;
-        self.render_pending(true);
-    }
-
-    fn image_as_face(&mut self) {
-        self.image_for_face = true;
-        self.render_pending(true);
-    }
-
-    fn do_send(&mut self, frames: Vec<Frame>, speed: u32) {
-        let Some(doc) = &self.image else { return };
-        if std::mem::take(&mut self.image_for_face) {
-            let name = std::path::Path::new(&doc.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            return self.own_face_draft(ownface::Draft { slot: None, name, design: Default::default(), frames, speed, preview: Anim::default(), places: Vec::new() });
-        }
-        let (name, path, anim) = (doc.name.clone(), doc.path.clone(), doc.anim.clone());
-        self.set_streaming(false);
-        self.interrupted = false;
-        self.last_manual = Some(Content::new(frames.clone(), speed));
-        self.set_mode(DisplayMode::Image);
-        self.add_log(trn!("log.sending", frames.len(), name = name));
-        let level = self.zstd_level();
-        self.submit(frames.clone(), speed, level, ColorDepth::Full, false);
-        let mut id = self.image.as_ref().map(|d| d.id.clone()).unwrap_or_default();
-        if id.is_empty() || self.gallery.entry(&id).is_none() {
-            // removed from the gallery while open: sending brings it back
-            id = self.gallery.add(&path, Some((anim.width, anim.height, anim.frames.len() as u32))).unwrap_or_default();
-            if let Some(d) = self.image.as_mut() {
-                d.id = id.clone();
-                d.source.id = id.clone();
-            }
-            let key = self.render_key();
-            self.gallery.update(&id, ItemSettings { fit: key.fit, pixel_art: key.pixel_art, crop: key.crop }, frames.first().cloned());
-        }
-        self.gallery.mark_sent(&id);
-        self.gallery_changed = true;
-        self.schedule_gallery_save();
-    }
-
-    fn open_files(&mut self, paths: Vec<PathBuf>) {
-        let Some(first) = paths.first().cloned() else { return };
-        if first.is_dir() || paths.len() > 1 {
-            let added = self.gallery.add_paths(&paths);
-            self.add_log(tr!("log.gallery_added", count = added.len()));
-            self.gallery_changed = true;
-            self.schedule_gallery_save();
-            self.request_missing_thumbs();
-        }
-        if !first.is_dir() {
-            self.open_image(first, AfterLoad::Nothing);
         }
     }
 
@@ -2853,13 +2757,13 @@ impl Controller {
             self.gallery.update(&id, s, None);
             let (tx, path) = (self.tx.clone(), path.clone());
             self.rt.spawn_blocking(move || {
-                let _ = tx.send(Msg::GalleryThumb(id, crate::gallery::render_file(&path, Some(s))));
+                let _ = tx.send(Msg::GalleryThumb(id, crate::gallery::render_file(&path, Some(s), &[])));
             });
         }
         self.gallery_changed = true;
         self.schedule_gallery_save();
         if send {
-            self.open_image(path, AfterLoad::Send(None));
+            self.send_file(path, None);
         }
     }
 
@@ -2997,87 +2901,40 @@ impl Controller {
         }
     }
 
-    fn own_faces_changed(&mut self) {
-        match serde_json::to_string(&self.own_faces) {
-            Ok(t) => self.settings.set_string("faces/own", &t),
+    fn slots_changed(&mut self) {
+        match serde_json::to_string(&self.slots) {
+            Ok(t) => self.settings.set_string("faces/slots", &t),
             Err(e) => self.add_log(e.to_string()),
         }
-        self.own_faces_load();
     }
 
-    fn own_faces_load(&mut self) {
-        let mine = self.own_faces.iter().map(|s| ownface::Mine { slot: s.slot, name: s.name.clone(), thumb: ownface::thumb(s) }).collect();
-        Arc::make_mut(&mut self.own_faces_view).mine = mine;
+    /// [`ownface::key`] of one of the gallery, as it is now.
+    fn own_key(&self, id: &str) -> Option<String> {
+        let picture = crate::gallery::hash_file(&self.gallery.file_path(id)?)?;
+        Some(ownface::key(&picture, &self.gallery.entry(id)?.live, &self.mac))
     }
 
-    /// Opens the editor of faces.
-    fn own_face_draft(&mut self, mut d: ownface::Draft) {
-        self.page = crate::ui::FACES_PAGE;
-        Arc::make_mut(&mut self.watchfaces).store.error = None;
-        let frames = crate::live::clock::face_frames(&d.design, &d.frames, &Local::now().naive_local());
-        d.places = crate::live::clock::face_places(&d.design);
-        d.preview = Anim { frames: Arc::new(frames), speed: d.speed, revision: d.preview.revision + 1 };
-        Arc::make_mut(&mut self.own_faces_view).draft = Some(d);
-    }
-
-    fn own_face_save(&mut self, send: bool) {
-        if self.own_faces_view.saving {
-            return;
-        }
-        let Some(d) = self.own_faces_view.draft.clone() else { return };
-        let old = self.own_faces.iter().find(|s| Some(s.slot) == d.slot);
-        let Some(slot) = d.slot.or_else(|| (0..ownface::SLOTS).find(|n| self.own_faces.iter().all(|s| s.slot != *n))) else {
-            return self.faces_error(tr!("ownface.full", n = ownface::SLOTS).into());
-        };
-        let name = Some(d.name.trim()).filter(|n| !n.is_empty()).unwrap_or(tr!("ownface.unnamed")).to_string();
-        let saved = ownface::Saved {
-            slot,
-            name,
-            design: d.design.clone(),
-            time: old.map_or_else(|| Local::now().timestamp(), |s| s.time),
-            sent: old.map(|s| s.sent.clone()).unwrap_or_default(),
-        };
-        Arc::make_mut(&mut self.own_faces_view).saving = true;
-        let tx = self.tx.clone();
-        self.rt.spawn_blocking(move || {
-            let r = ownface::write_background(slot, &d.frames, d.speed).map_err(|e| e.to_string());
-            let _ = tx.send(Msg::OwnFaceSaved(saved, send, r));
-        });
-    }
-
-    fn own_face_saved(&mut self, saved: ownface::Saved, send: bool, r: Result<(), String>) {
-        let view = Arc::make_mut(&mut self.own_faces_view);
-        view.saving = false;
-        if let Err(e) = r {
-            return self.faces_error(e);
-        }
-        view.draft = None;
-        let slot = saved.slot;
-        self.own_faces.retain(|s| s.slot != slot);
-        self.own_faces.push(saved);
-        self.own_faces.sort_by_key(|s| s.slot);
-        self.own_faces_changed();
-        if send {
-            self.own_face_show(slot);
-        }
-    }
-
-    fn own_face_show(&mut self, slot: u8) {
+    fn own_face_show(&mut self, entry: &str) {
         if self.conn != Conn::Connected {
             return self.faces_error(tr!("faces.no_link").into());
         }
         if self.watchfaces.store.busy.is_some() {
             return;
         }
-        let Some(s) = self.own_faces.iter().find(|s| s.slot == slot) else { return };
-        let there = s.sent == s.key(&self.mac);
-        let face = (ownface::id(slot), s.name.clone(), ownface::thumb(s));
+        let Some(key) = self.own_key(entry) else { return };
+        let s = ownface::take(&mut self.slots, entry);
+        let (slot, there) = (s.slot, s.sent == key);
+        self.slots_changed();
+        let name = self.gallery.entry(entry).map(|e| e.name.clone()).unwrap_or_default();
         Arc::make_mut(&mut self.watchfaces).store.error = None;
         self.set_streaming(false);
         self.interrupted = false;
         self.set_mode(DisplayMode::Idle);
-        self.watchface = Some(face);
+        self.watchface = Some((ownface::id(slot), name, self.gallery.thumb(entry)));
         self.watchface_tried = false;
+        self.gallery.mark_sent(entry);
+        self.gallery_changed = true;
+        self.schedule_gallery_save();
         if there {
             self.restore_content();
         } else {
@@ -3087,15 +2944,17 @@ impl Controller {
 
     /// Writes the face to the speaker's memory; [`Self::watchface_saved`] shows it.
     fn own_face_write(&mut self, slot: u8) {
-        let Some(s) = self.own_faces.iter_mut().find(|s| s.slot == slot) else { return };
-        self.watchface_tried = true;
-        self.own_face_key = s.key(&self.mac);
+        let Some(s) = self.slots.iter_mut().find(|s| s.slot == slot) else { return };
         s.sent.clear(); // until it is there we do not know what is
-        let (s, id) = (s.clone(), ownface::id(slot));
-        self.own_faces_changed();
+        let entry = s.entry.clone();
+        let (Some(key), Some(path), Some(e)) = (self.own_key(&entry), self.gallery.file_path(&entry), self.gallery.entry(&entry)) else { return };
+        let (id, live) = (ownface::id(slot), e.live.clone());
+        self.watchface_tried = true;
+        self.own_face_key = key;
+        self.slots_changed();
         Arc::make_mut(&mut self.watchfaces).store.busy = Some(id);
         let send = self.watchfaces_sink();
-        self.rt.spawn_blocking(move || send(watchfaces::Event::Files(id, ownface::build(&s))));
+        self.rt.spawn_blocking(move || send(watchfaces::Event::Files(id, ownface::build(slot, &path, &live))));
     }
 
     fn watchface_install(&mut self, asked: Option<i64>) {
@@ -3126,9 +2985,9 @@ impl Controller {
         if !ok {
             return self.faces_error(tr!("faces.not_taken").into());
         }
-        if let Some(s) = self.own_faces.iter_mut().find(|s| watchfaces::saved_name(ownface::id(s.slot)) == name) {
+        if let Some(s) = self.slots.iter_mut().find(|s| watchfaces::saved_name(ownface::id(s.slot)) == name) {
             s.sent = std::mem::take(&mut self.own_face_key);
-            self.own_faces_changed();
+            self.slots_changed();
         }
         if self.watchface.as_ref().is_some_and(|w| watchfaces::saved_name(w.0) == name) {
             self.restore_content();
@@ -3185,38 +3044,6 @@ impl Controller {
         }
     }
 
-    fn design_save(&mut self, png: &[u8], name: &str, replaces: Option<String>, send: bool) -> Result<(), String> {
-        let name = community::clean(name);
-        let path = community::temp_file(&format!("{}.png", if name.is_empty() { "MiniToo" } else { &name }), png)?;
-        let added = self.gallery.add_design(&path, replaces.as_deref());
-        let _ = std::fs::remove_file(&path);
-        let _ = path.parent().map(std::fs::remove_dir);
-        let (id, replaced) = added.ok_or_else(|| tr!("design.not_saved").to_string())?;
-        if let (true, Some(old)) = (replaced, replaces) {
-            // what showed the drawing goes on with the new one
-            let (before, now) = (format!("image:{old}"), format!("image:{id}"));
-            let mut rules = self.app_rules.iter_mut().filter(|r| r.mode == before).peekable();
-            if rules.peek().is_some() {
-                rules.for_each(|r| r.mode = now.clone());
-                self.app_rules_changed();
-            }
-            if let Some(d) = self.image.as_mut().filter(|d| d.id == old) {
-                d.id.clear();
-                d.source.id.clear();
-            }
-        }
-        if let (Some(e), Some(p)) = (self.gallery.entry(&id), self.gallery.file_path(&id)) {
-            let s = e.settings.unwrap_or(ItemSettings { fit: Fit::Crop, pixel_art: true, crop: media::default_crop(e.width, e.height) });
-            self.gallery.update(&id, s, crate::gallery::render_file(&p, Some(s)));
-        }
-        self.gallery_changed = true;
-        self.schedule_gallery_save();
-        if send && let Some(p) = self.gallery.file_path(&id) {
-            self.open_image(p, AfterLoad::Send(None));
-        }
-        Ok(())
-    }
-
     fn community_event(&mut self, serial: u64, ev: community::Event) {
         let current = serial == self.community_serial;
         match ev {
@@ -3263,8 +3090,8 @@ impl Controller {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
-                for (id, path, settings) in missing {
-                    let f = crate::gallery::render_file(&path, settings);
+                for (id, path, settings, live) in missing {
+                    let f = crate::gallery::render_file(&path, settings, &live);
                     if tx.send(Msg::GalleryThumb(id, f)).is_err() {
                         break;
                     }
@@ -3293,7 +3120,7 @@ impl Controller {
         self.rt.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 for p in missing {
-                    let f = crate::gallery::render_file(&p, None);
+                    let f = crate::gallery::render_file(&p, None, &[]);
                     if tx.send(Msg::FolderThumb(p, f)).is_err() {
                         break;
                     }
@@ -3482,14 +3309,11 @@ impl Controller {
                 | Command::RotationNext
                 | Command::SetClaudeMode(_)
                 | Command::StartStream
-                | Command::SendImage
                 | Command::GallerySend(_)
                 | Command::FolderSend(_)
                 | Command::CommunityGet(_, true)
                 | Command::FaceShow(_)
-                | Command::OwnFaceShow(_)
-                | Command::OwnFaceSave { send: true }
-                | Command::DesignSave { send: true, .. }
+                | Command::WorkSave { send: true, .. }
                 | Command::Builtin(_)
         ) {
             self.skip_rule();
@@ -3778,89 +3602,17 @@ impl Controller {
                 self.apply_formats();
             }
 
-            Command::OpenFiles(paths) => self.open_files(paths),
             Command::AddPaths(paths) => {
-                let single_file = paths.len() == 1 && paths[0].is_file();
                 let added = self.gallery.add_paths(&paths);
-                if !single_file {
-                    self.add_log(tr!("log.gallery_added", count = added.len()));
-                }
+                self.add_log(tr!("log.gallery_added", count = added.len()));
+                let failed = paths.iter().find(|p| added.is_empty() && !p.is_dir()).map(|p| p.display().to_string());
+                self.image_error = failed.map(|p| tr!("app.open_failed", file = p, error = tr!("media.unsupported")));
                 self.gallery_changed = true;
                 self.schedule_gallery_save();
                 self.request_missing_thumbs();
-                if single_file {
-                    self.open_image(paths[0].clone(), AfterLoad::Nothing);
-                }
             }
-            Command::SetFit(f) => self.set_fit(f),
-            Command::SetPixelArt(v) => {
-                if v != self.pixel_art {
-                    self.pixel_art = v;
-                    self.schedule_pending();
-                }
-            }
-            Command::SetCrop(r) => {
-                let r = r.clamped();
-                if r != self.crop && r.w > 0.0 && r.h > 0.0 {
-                    self.crop = r;
-                    self.schedule_pending();
-                }
-            }
-            Command::ResetCrop => {
-                if let Some(d) = &self.image {
-                    self.crop = media::default_crop(d.anim.width, d.anim.height);
-                    self.schedule_pending();
-                }
-            }
-            Command::SendImage => self.send_image(),
-            Command::OwnFaceNew(None) => self.image_as_face(),
-            Command::OwnFaceNew(Some(id)) => {
-                if let Some(p) = self.gallery.file_path(&id) {
-                    self.open_image(p, AfterLoad::Face);
-                }
-            }
-            Command::OwnFaceEdit(slot) => {
-                let Some(s) = self.own_faces.iter().find(|s| s.slot == slot) else { return };
-                match ownface::read_background(slot, usize::MAX) {
-                    Some((frames, speed)) => {
-                        let d = ownface::Draft { slot: Some(slot), name: s.name.clone(), design: s.design.clone(), frames, speed, preview: Anim::default(), places: Vec::new() };
-                        self.own_face_draft(d);
-                    }
-                    None => self.faces_error(tr!("ownface.lost").into()),
-                }
-            }
-            Command::OwnFaceChange(name, design) => {
-                if let Some(d) = self.own_faces_view.draft.clone() {
-                    if d.design == design {
-                        Arc::make_mut(&mut self.own_faces_view).draft = Some(ownface::Draft { name, ..d });
-                    } else {
-                        self.own_face_draft(ownface::Draft { name, design, ..d });
-                    }
-                }
-            }
-            Command::OwnFaceSave { send } => self.own_face_save(send),
-            Command::OwnFaceCancel => Arc::make_mut(&mut self.own_faces_view).draft = None,
-            Command::OwnFaceShow(slot) => self.own_face_show(slot),
-            Command::OwnFaceRemove(slot) => {
-                // being written: its place is not free yet
-                if self.watchfaces.store.busy != Some(ownface::id(slot)) {
-                    self.own_faces.retain(|s| s.slot != slot);
-                    let _ = std::fs::remove_file(ownface::file(slot));
-                    self.own_faces_changed();
-                }
-            }
-            Command::GalleryOpen(id) => {
-                if let Some(p) = self.gallery.file_path(&id) {
-                    self.open_image(p, AfterLoad::Nothing);
-                }
-            }
-            Command::GallerySend(id) => {
-                if self.image.as_ref().is_some_and(|d| d.id == id) {
-                    self.send_image();
-                } else if let Some(p) = self.gallery.file_path(&id) {
-                    self.open_image(p, AfterLoad::Send(None));
-                }
-            }
+            Command::WorkSave { id, work, send } => self.work_save(*work, id, send),
+            Command::GallerySend(id) => self.gallery_send(&id),
             Command::GalleryFavorite(id, on) => {
                 self.gallery.set_favorite(&id, on);
                 self.gallery_changed = true;
@@ -3868,11 +3620,10 @@ impl Controller {
             }
             Command::GalleryRemove(id) => {
                 self.gallery.remove(&id);
-                if let Some(d) = self.image.as_mut() {
-                    if d.id == id {
-                        d.id.clear();
-                        d.source.id.clear();
-                    }
+                // being written: its place is not free yet
+                if self.slots.iter().any(|s| s.entry == id && self.watchfaces.store.busy != Some(ownface::id(s.slot))) {
+                    self.slots.retain(|s| s.entry != id);
+                    self.slots_changed();
                 }
                 self.gallery_changed = true;
                 self.schedule_gallery_save();
@@ -3938,13 +3689,7 @@ impl Controller {
                 self.settings.set_int("community/fit", f as i64);
             }
             Command::CommunityGet(id, send) => self.community_get(id, send),
-            Command::DesignSave { png, name, replaces, send } => {
-                if let Err(e) = self.design_save(&png, &name, replaces, send) {
-                    self.add_log(e);
-                }
-            }
-            Command::FolderOpen(p) => self.open_image(p, AfterLoad::Nothing),
-            Command::FolderSend(p) => self.open_image(p, AfterLoad::Send(None)),
+            Command::FolderSend(p) => self.send_file(p, None),
 
             Command::SelectSource => self.start_capture(true),
             Command::StartCapture => self.start_capture(false),
@@ -4249,7 +3994,7 @@ impl Controller {
                     return Response::error(400, "path required");
                 };
                 let fit = Fit::parse(v.get("fit").and_then(|x| x.as_str()).unwrap_or("crop"));
-                self.open_image(PathBuf::from(path), AfterLoad::Send(Some(fit)));
+                self.send_file(PathBuf::from(path), Some(fit));
                 Response::ok()
             }
             ("POST", "/raw") => {
@@ -4507,12 +4252,10 @@ impl Controller {
                 date_format: self.settings.string("ui/dateFormat", "auto"),
             },
             image: ImageState {
-                source: self.image.as_ref().map(|d| d.source.clone()),
-                fit: self.fit,
-                pixel_art: self.pixel_art,
-                crop: self.crop,
-                preview: self.preview.clone(),
-                source_frames: self.image.as_ref().map(|d| d.anim.frames.len()).unwrap_or(0),
+                dir: self.gallery.dir().to_path_buf(),
+                shown: self.image.clone().filter(|_| self.mode == DisplayMode::Image),
+                slots: self.slots.iter().map(|s| (s.entry.clone(), ownface::id(s.slot))).collect(),
+                saves: self.saves,
                 gallery: self.gallery_view.clone(),
                 folder: self.gallery.folder().map(Path::to_path_buf),
                 folder_items: self.folder_view.clone(),
@@ -4521,7 +4264,6 @@ impl Controller {
             },
             community: self.community.clone(),
             watchfaces: self.watchfaces_view(),
-            own_faces: self.own_faces_view.clone(),
             screen: ScreenState {
                 status: self.screen.status,
                 has_token: self.screen.restore_token.is_some(),

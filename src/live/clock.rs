@@ -8,7 +8,7 @@ use crate::fonts::FontSpec;
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::i18n::tr;
 use crate::settings::Settings;
-use crate::ownface::{Place, WEATHER as WEATHER_PART};
+use crate::ownface::{Live, Style, What};
 use crate::protocol::{clock_field as field, ClockPicture, ClockTemperature, SpeakerClock, DEGREES};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Timelike};
 use std::time::Duration;
@@ -856,120 +856,126 @@ struct Line {
     ink: (f32, f32),
     /// how far letters stick out of their places, left and right
     over: (f32, f32),
-    /// percent of the size in the template
-    size: u16,
 }
 
-/// The lines of a face made by the user, crisp: only black pixels let the background through.
-fn face_lines(d: &crate::ownface::Design, now: &NaiveDateTime) -> Vec<Line> {
-    use crate::ownface::Layout;
-    let twelve = crate::i18n::twelve_hours();
-    let hours = if twelve { "%-I:%M" } else { "%H:%M" };
-    let mut date = tr("date.short").to_string();
-    if twelve {
-        date = tr!("clock.pixel.date_ampm", ampm = "%p", date = date);
-    }
-    // black itself would be a hole
-    let color = Color::hex(if d.color == 0 { 0x080808 } else { d.color });
-    let user = Some(d.font.as_str()).filter(|f| !f.is_empty()).and_then(crate::fonts::user);
-    let sized = |pattern: &str, px: f32, y: f32, left: bool, size: u16| {
+/// A text of a face made by the user, centred on its place, or the nearest one inside the screen.
+/// Crisp: only black pixels let the background through.
+fn label(pattern: &str, s: &Style, now: &NaiveDateTime) -> Line {
+    let user = Some(s.font.as_str()).filter(|f| !f.is_empty()).and_then(crate::fonts::user);
+    let sized = |px: f32| {
         // small and narrow, an «m» is a blot
-        let font = FontSpec { px, bold: true, mono: d.mono && px > 20.0, aa: false, user };
-        let (x, w) = if size > 100 { (0.0, 160.0) } else { (8.0, 144.0) };
-        let mut l = Line::new(now, pattern, r(x, y, w, (font.height().ceil() + 2.0).min(64.0)), font, color, false, false);
-        l.outline = d.outline;
+        let font = FontSpec { px, bold: true, mono: s.mono && px > 20.0, aa: false, user };
+        let place = r(0.0, 32.0, WIDTH as f32, (font.height().ceil() + 2.0).min(64.0));
+        let mut l = Line::new(now, pattern, place, font, solid(s.color), false, false);
+        l.outline = s.outline;
         l.fit_ink();
-        let extra = if d.outline { 2.0 } else { 0.0 } + l.over.0 + l.over.1;
-        let shift = if left { l.parts[0].1 - 6.0 } else { (extra * l.parts.len() as f32 / 2.0).round() };
+        let extra = if s.outline { 2.0 } else { 0.0 } + l.over.0 + l.over.1;
         for (i, (_, x, w)) in l.parts.iter_mut().enumerate() {
-            *x += extra * i as f32 - shift;
+            *x += extra * i as f32;
             *w += extra;
         }
         l
     };
-    let part = std::cell::Cell::new(0);
-    let line = |pattern: &str, px: f32, y: f32, left: bool| {
-        let size = d.size[part.replace(1)];
-        let mut now_px = (px * size as f32 / 100.0).round().max(7.0);
-        loop {
-            let mut l = sized(pattern, now_px, y, left, size);
-            let [_, _, w, h] = l.place();
-            if l.font.px <= 6.0 || w <= WIDTH as i32 && h <= 64 && l.parts.iter().all(|p| p.2 <= 64.0) {
-                l.size = (l.font.px / px * 100.0).round() as u16;
-                return l;
-            }
-            now_px = l.font.px - 1.0;
+    let mut px = (s.size as f32).max(7.0);
+    let mut l = loop {
+        let l = sized(px);
+        let [_, _, w, h] = l.place();
+        if l.font.px <= 6.0 || w <= WIDTH as i32 && h <= 64 && l.parts.iter().all(|p| p.0.0 == 0 || p.2 <= 64.0) {
+            break l;
         }
+        px = l.font.px - 1.0;
     };
-    // the weather goes above
-    let down = if d.weather { 9.0 } else { 0.0 };
-    let mut lines = match d.layout {
-        Layout::Center => vec![line(hours, 46.0, 24.0 + down, false), line(&date, 14.0, 82.0 + down, false)],
-        Layout::Corner => vec![line(hours, 30.0, 72.0, true), line(&date, 12.0, 106.0, true)],
-        Layout::Top => vec![line(hours, 34.0, 2.0, false), line(&date, 12.0, 42.0, false)],
-        Layout::TimeOnly if twelve => vec![line(hours, 50.0, 28.0 + down, false), line("%p", 14.0, 92.0 + down, false)],
-        Layout::TimeOnly => vec![line(hours, 50.0, 34.0 + down, false)],
-    };
-    for (l, by) in lines.iter_mut().zip(d.moved) {
-        let (dx, dy) = kept_inside(l.place(), by);
-        l.rect.y += dy as f32;
-        l.ink.0 += dy as f32;
-        l.parts.iter_mut().for_each(|p| p.1 += dx as f32);
-    }
-    lines
+    let [x, y, w, h] = l.place();
+    let (left, top) = inside(s, w, h);
+    l.rect.y += (top - y) as f32;
+    l.ink.0 += (top - y) as f32;
+    l.parts.iter_mut().for_each(|p| p.1 += (left - x) as f32);
+    l
 }
 
-/// `by`, or less if the place (left, top, width, height) would leave the screen.
-fn kept_inside([x, y, w, h]: [i32; 4], by: (i16, i16)) -> (i32, i32) {
-    let keep = |at: i32, size: i32, by: i16, all: i32| (at + by as i32).min(all - size).max(0) - at;
-    (keep(x, w, by.0, WIDTH as i32), keep(y, h, by.1, HEIGHT as i32))
+/// Black itself would be a hole.
+fn solid(color: u32) -> Color {
+    Color::hex(if color == 0 { 0x080808 } else { color })
+}
+
+/// Left and top of something centred on its place, without leaving the screen.
+fn inside(s: &Style, w: i32, h: i32) -> (i32, i32) {
+    let keep = |at: i16, size: i32, all: usize| (at as i32 - size / 2).min(all as i32 - size).max(0);
+    (keep(s.x, w, WIDTH), keep(s.y, h, HEIGHT))
+}
+
+/// `dated`: the date is there too, and brings AM or PM.
+fn pattern(what: What, dated: bool) -> String {
+    let twelve = crate::i18n::twelve_hours();
+    match what {
+        What::Time if !twelve => "%H:%M".into(),
+        What::Time if dated => "%-I:%M".into(),
+        What::Time => "%-I:%M %p".into(),
+        _ if twelve => tr!("clock.pixel.date_ampm", ampm = "%p", date = tr("date.short")),
+        _ => tr("date.short").to_string(),
+    }
+}
+
+fn dated(live: &[Live]) -> bool {
+    live.iter().any(|l| l.what == What::Date)
+}
+
+fn face_lines(live: &[Live], now: &NaiveDateTime) -> Vec<Line> {
+    live.iter().filter(|l| l.what != What::Weather).map(|l| label(&pattern(l.what, dated(live)), &l.style, now)).collect()
 }
 
 /// The letters a font needs for a face.
 pub fn face_letters() -> String {
     let day = |m: u32, d: u32| NaiveDate::from_ymd_opt(2023, m, d).and_then(|d| d.and_hms_opt(0, 0, 0)).unwrap_or_default();
     let mut all = String::from("0123456789:");
-    for l in face_lines(&Default::default(), &day(1, 1)) {
-        all.extend(l.parts.iter().flat_map(|((_, t), ..)| t).flat_map(|t| t.chars()).filter(|c| !c.is_whitespace()));
-    }
+    let l = label(&pattern(What::Date, true), &Style::of(What::Date), &day(1, 1));
+    all.extend(l.parts.iter().flat_map(|((_, t), ..)| t).flat_map(|t| t.chars()).filter(|c| !c.is_whitespace()));
     all
 }
 
-/// What the user can drag, where it is now.
-pub fn face_places(d: &crate::ownface::Design) -> Vec<Place> {
-    let lines = face_lines(d, &Local::now().naive_local());
-    let mut places: Vec<_> = lines.iter().enumerate().map(|(part, l)| Place { part, rect: l.place(), size: l.size }).collect();
-    places.extend(face_weather(d).map(|(p, t)| {
-        let (x, y) = (p.x.min(t.x), p.y.min(t.y));
-        let (right, bottom) = ((p.x + p.w).max(t.x + t.font.w), (p.y + p.h).max(t.y + t.font.h));
-        Place { part: WEATHER_PART, rect: [x, y, right - x, bottom - y].map(|v| v as i32), size: (p.w as f32 / ICON * 100.0).round() as u16 }
-    }));
-    places
+/// Where a part of a face is (left, top, width, height), and its real size.
+pub fn place(l: &Live, dated: bool) -> ([i32; 4], u16) {
+    if l.what == What::Weather {
+        let (p, t) = face_weather(&l.style);
+        let (y, bottom) = (p.y.min(t.y), (p.y + p.h).max(t.y + t.font.h));
+        return ([p.x, y, t.x + t.font.w - p.x, bottom - y].map(|v| v as i32), p.w as u16);
+    }
+    let line = label(&pattern(l.what, dated), &l.style, &Local::now().naive_local());
+    (line.place(), line.font.px.round() as u16)
+}
+
+fn text_line(text: &str, s: &Style) -> Line {
+    label(&text.replace('%', "%%"), s, &NaiveDateTime::default())
+}
+
+/// As [`place`], for a text that does not change.
+pub fn text_place(text: &str, s: &Style) -> ([i32; 4], u16) {
+    let line = text_line(text, s);
+    // ponytail: some forty letters fit in a line, the rest is cut; wrap them if that is too few
+    let [x, y, w, h] = line.place();
+    ([x, y, w.min(WIDTH as i32), h], line.font.px.round() as u16)
+}
+
+/// A text that does not change, on nothing.
+pub fn text_image(text: &str, s: &Style) -> image::RgbaImage {
+    let mut c = Canvas::new(WIDTH as u32, HEIGHT as u32);
+    text_line(text, s).fixed(&mut c, 1);
+    c.to_image()
 }
 
 /// Side of the picture of the weather at its full size.
 const ICON: f32 = 36.0;
 
-/// The places of the weather on a face of the user: a picture and the degrees next to it.
-fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemperature)> {
-    use crate::ownface::Layout;
-    if !d.weather {
-        return None;
-    }
-    let side = (ICON * d.size[WEATHER_PART] as f32 / 100.0).round().clamp(16.0, 64.0) as i32;
+/// The weather on a face of the user: a picture and the degrees next to it.
+fn face_weather(d: &Style) -> (ClockPicture, ClockTemperature) {
+    let side = d.size.clamp(16, 64) as i32;
     let s = side as f32 / ICON;
     // the nearest font to the size of the picture
     let font = &DEGREES[if s < 0.5 { 0 } else if s < 0.8 { 1 } else { 2 }];
     let (dw, dh) = (font.w as i32, font.h as i32);
-    let (w, h) = (side + 2 + dw, side.max(dh));
-    let (icon_first, x, y) = match d.layout {
-        Layout::Center | Layout::TimeOnly => (true, 81 - w / 2, 2),
-        Layout::Corner => (false, 154 - w, 6),
-        Layout::Top => (false, 154 - w, 86),
-    };
-    let (dx, dy) = kept_inside([x, y, w, h], d.moved[WEATHER_PART]);
-    let (left, top) = (x + dx, y + dy);
-    let (x, tx) = if icon_first { (left, left + side + 2) } else { (left + dw + 2, left) };
+    let h = side.max(dh);
+    let (x, top) = inside(d, side + 2 + dw, h);
+    let tx = x + side + 2;
     let (y, ty) = (top + (h - side) / 2, top + (h - dh) / 2);
     let icon = |code: i64, day: bool| {
         let mut c = Canvas::device();
@@ -988,7 +994,7 @@ fn face_weather(d: &crate::ownface::Design) -> Option<(ClockPicture, ClockTemper
     };
     let values = [true, false].into_iter().flat_map(|day| [0, 2, 63, 73, 45].map(|code| (code, day))).map(|(code, day)| icon(code, day)).collect();
     let color = if d.color == 0 { 0x080808 } else { d.color };
-    Some((ClockPicture { field: field::WEATHER, x: x as usize, y: y as usize, w: side as usize, h: side as usize, values }, ClockTemperature { x: tx as usize, y: ty as usize, color, font, right: !icon_first, plate: d.outline && !font.edge }))
+    (ClockPicture { field: field::WEATHER, x: x as usize, y: y as usize, w: side as usize, h: side as usize, values }, ClockTemperature { x: tx as usize, y: ty as usize, color, font, right: false, plate: d.outline && !font.edge })
 }
 
 /// The background with what is under the degrees.
@@ -1001,9 +1007,9 @@ fn with_plate(f: &Frame, t: Option<&ClockTemperature>) -> Canvas {
 }
 
 /// A face of the user for the speaker's memory; its place there is for the caller to set.
-pub fn face_clock(d: &crate::ownface::Design, frames: &[Frame], speed: u32) -> SpeakerClock {
-    let lines = face_lines(d, &Local::now().naive_local());
-    let (sky, temperature) = face_weather(d).unzip();
+pub fn face_clock(live: &[Live], frames: &[Frame], speed: u32) -> SpeakerClock {
+    let lines = face_lines(live, &Local::now().naive_local());
+    let (sky, temperature) = live.iter().find(|l| l.what == What::Weather).map(|l| face_weather(&l.style)).unzip();
     let background = frames
         .iter()
         .map(|f| {
@@ -1021,13 +1027,13 @@ pub fn face_clock(d: &crate::ownface::Design, frames: &[Frame], speed: u32) -> S
 }
 
 /// What the speaker will show at `now`.
-pub fn face_frames(d: &crate::ownface::Design, frames: &[Frame], now: &NaiveDateTime) -> Vec<Frame> {
-    let lines = face_lines(d, now);
+pub fn face_frames(live: &[Live], frames: &[Frame], now: &NaiveDateTime) -> Vec<Frame> {
+    let lines = face_lines(live, now);
     let mut top = Canvas::device();
     top.fill(Color::BLACK);
     let clear = top.to_frame();
     lines.iter().for_each(|l| l.fixed(&mut top, 1));
-    let (sky, temperature) = face_weather(d).unzip();
+    let (sky, temperature) = live.iter().find(|l| l.what == What::Weather).map(|l| face_weather(&l.style)).unzip();
     if let Some(t) = &temperature {
         // an example, in the likeness of the speaker's font
         let place = r(t.x as f32, t.y as f32, t.font.w as f32, t.font.h as f32);
@@ -1110,7 +1116,7 @@ impl Line {
             texts.iter().map(|(_, t)| t.iter().map(|t| Canvas::text_width(t, font)).fold(0.0, f32::max).ceil()).collect()
         };
         let mut w = widths(font);
-        while font.px > 6.0 && (w.iter().sum::<f32>() > rect.w - 2.0 || w.iter().any(|w| *w > 64.0)) {
+        while font.px > 6.0 && (w.iter().sum::<f32>() > rect.w - 2.0 || texts.iter().zip(&w).any(|((f, _), w)| *f != 0 && *w > 64.0)) {
             font.px -= 1.0;
             w = widths(font);
         }
@@ -1120,7 +1126,7 @@ impl Line {
             parts.push((t, x, w));
             x += w;
         }
-        Line { parts, rect, font, color, glow, outline: false, ink: (rect.y, rect.h), over: (0.0, 0.0), size: 100 }
+        Line { parts, rect, font, color, glow, outline: false, ink: (rect.y, rect.h), over: (0.0, 0.0) }
     }
 
     /// Leaves no empty rows over and under the letters, and room for those that lean out.
@@ -1320,72 +1326,87 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 10, 9).unwrap().and_hms_opt(h, m, s).unwrap()
     }
 
+    fn face(times: u16, change: impl Fn(&mut Style)) -> Vec<Live> {
+        let live = [What::Time, What::Date, What::Weather].map(|what| {
+            let mut style = Style::of(what);
+            style.size = style.size * times / 100;
+            change(&mut style);
+            Live { what, style }
+        });
+        live.into()
+    }
+
+    /// Everything of a face is where the speaker takes it.
+    fn check_places(own: &SpeakerClock, what: &str) {
+        for p in &own.pictures {
+            assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{what}: {} {},{} {}x{}", p.field, p.x, p.y, p.w, p.h);
+        }
+    }
+
     #[test]
     fn faces_of_the_user() {
-        use crate::ownface::{Design, Layout};
         let bg: Vec<Frame> = [Frame::solid(200, 40, 40), Frame::solid(40, 80, 200)].into();
-        for layout in Layout::ALL {
-            for (mono, outline, weather) in [(false, true, false), (true, false, false), (false, true, true), (true, false, true)] {
-                let d = Design { layout, mono, outline, weather, ..Default::default() };
-                let own = face_clock(&d, &bg, 100);
-                assert_eq!((own.background.len(), own.speed), (2, 100));
-                assert_eq!(own.pictures.iter().any(|p| p.field == field::WEATHER && p.values.len() == 10), weather);
-                let items = own.encode(0).config["ItemList"].to_string();
-                assert_eq!(items.contains(",52,24,32,4,1,448,FFFFFF,101010,0,") || items.contains(",52,24,32,5,1,448,FFFFFF,101010,0,"), weather);
-                if let Some(t) = own.temperature {
-                    let over = |p: &&ClockPicture| t.x < p.x + p.w && p.x < t.x + t.font.w && t.y < p.y + p.h && p.y < t.y + t.font.h;
-                    assert_eq!(own.pictures.iter().find(over), None, "{layout:?}");
-                }
-                for p in &own.pictures {
-                    assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{layout:?}: {} {},{} {}x{}", p.field, p.x, p.y, p.w, p.h);
-                    assert_eq!(p.values[p.values.len() - 1].pixel(p.x, p.y), [0; 3], "the background shows in the corner");
-                }
-                let f = &face_frames(&d, &bg, &at(23, 48, 0))[1];
-                assert_eq!(f.pixel(0, 127), [40, 80, 200]);
-                assert!((0..128).any(|y| (0..160).any(|x| f.pixel(x, y) == [255; 3])));
-                if let Ok(dir) = std::env::var("CLOCK_PNG") {
-                    std::fs::write(format!("{dir}/face{layout:?}{mono}{weather}.png"), f.png()).unwrap();
-                    if let Some(p) = own.pictures.iter().find(|p| p.field == field::WEATHER) {
-                        for (i, v) in p.values.iter().enumerate() {
-                            std::fs::write(format!("{dir}/sky{layout:?}{mono}{i}.png"), v.png()).unwrap();
-                        }
-                    }
-                }
+        for (mono, outline, weather) in [(false, true, false), (true, false, false), (false, true, true), (true, false, true)] {
+            let mut d = face(100, |s| (s.mono, s.outline) = (mono, outline));
+            d.truncate(if weather { 3 } else { 2 });
+            let own = face_clock(&d, &bg, 100);
+            assert_eq!((own.background.len(), own.speed), (2, 100));
+            assert_eq!(own.pictures.iter().any(|p| p.field == field::WEATHER && p.values.len() == 10), weather);
+            let items = own.encode(0).config["ItemList"].to_string();
+            assert_eq!(items.contains(",52,24,32,4,1,448,FFFFFF,101010,0,") || items.contains(",52,24,32,5,1,448,FFFFFF,101010,0,"), weather);
+            if let Some(t) = own.temperature {
+                let over = |p: &&ClockPicture| t.x < p.x + p.w && p.x < t.x + t.font.w && t.y < p.y + p.h && p.y < t.y + t.font.h;
+                assert_eq!(own.pictures.iter().find(over), None);
+            }
+            check_places(&own, "as they start");
+            for p in &own.pictures {
+                assert_eq!(p.values[p.values.len() - 1].pixel(p.x, p.y), [0; 3], "the background shows in the corner");
+            }
+            let f = &face_frames(&d, &bg, &at(23, 48, 0))[1];
+            assert_eq!(f.pixel(0, 127), [40, 80, 200]);
+            assert!((0..128).any(|y| (0..160).any(|x| f.pixel(x, y) == [255; 3])));
+            if let Ok(dir) = std::env::var("CLOCK_PNG") {
+                std::fs::write(format!("{dir}/face{mono}{weather}.png"), f.png()).unwrap();
             }
         }
     }
 
     #[test]
     fn parts_of_a_face_are_dragged() {
-        use crate::ownface::{Design, Layout};
-        for layout in Layout::ALL {
-            let d = Design { layout, weather: true, ..Default::default() };
-            let before = face_places(&d);
-            let moved = face_places(&Design { moved: [(0, 0), (0, 0), (-3, 4)], ..d.clone() });
-            for (a, b) in before.iter().zip(&moved) {
-                let by = if a.part == WEATHER_PART { [-3, 4] } else { [0, 0] };
-                let (a, b) = (a.rect, b.rect);
-                assert_eq!([b[0] - a[0], b[1] - a[1], b[2], b[3]], [by[0], by[1], a[2], a[3]], "{layout:?}");
-            }
-            for far in [(-999, -999), (999, 999), (i16::MIN, i16::MAX)] {
-                let mut last = [0; 3];
-                for size in [40, 70, 100, 160, 400] {
-                    let d = Design { moved: [far; 3], size: [size; 3], ..d.clone() };
-                    let (sky, degrees) = face_weather(&d).unwrap();
-                    assert!(sky.x + sky.w <= degrees.x || degrees.x + degrees.font.w <= sky.x, "{layout:?} {size}");
-                    assert!(degrees.font.edge || degrees.plate, "readable on any background");
-                    assert_eq!(degrees.font, &DEGREES[match size { 40 => 0, 70 => 1, _ => 2 }]);
-                    for p in &face_clock(&d, &[Frame::black()], 100).pictures {
-                        assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{layout:?} {far:?} {size}: field {}", p.field);
-                    }
-                    for Place { part, rect: [x, y, w, h], size: real } in face_places(&d) {
-                        assert!(x >= 0 && y >= 0 && x + w <= WIDTH as i32 && y + h <= HEIGHT as i32, "{layout:?} {far:?} {size}");
-                        assert!(x == 0 || x + w == WIDTH as i32, "it reaches the edge");
-                        assert!(w * h >= last[part] && real <= size.max(55) + 5, "{layout:?} {size}: {real}");
-                        last[part] = w * h;
-                    }
+        for l in face(50, |_| ()) {
+            let moved = Live { style: Style { x: l.style.x - 3, y: l.style.y + 4, ..l.style.clone() }, ..l.clone() };
+            let ([x, y, w, h], size) = place(&l, true);
+            assert_eq!(place(&moved, true), ([x - 3, y + 4, w, h], size));
+        }
+        for (x, y) in [(-999, -999), (999, 999), (i16::MIN, i16::MAX)] {
+            let mut last = [0; 3];
+            for times in [40, 70, 100, 160, 400] {
+                let d = face(times, |s| (s.x, s.y) = (x, y));
+                check_places(&face_clock(&d, &[Frame::black()], 100), &format!("{x} {times}"));
+                let (sky, degrees) = face_weather(&d[2].style);
+                assert!(sky.x + sky.w <= degrees.x);
+                assert!(degrees.font.edge || degrees.plate, "readable on any background");
+                for (l, last) in d.iter().zip(&mut last) {
+                    let ([x, y, w, h], size) = place(l, true);
+                    assert!(x >= 0 && y >= 0 && x + w <= WIDTH as i32 && y + h <= HEIGHT as i32, "{l:?}");
+                    assert!(x == 0 || x + w == WIDTH as i32, "it reaches the edge");
+                    assert!(w * h >= *last && size <= l.style.size.max(16), "{l:?}: {size}");
+                    *last = w * h;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn texts_of_the_user() {
+        let s = Style { size: 160, ..Style::of(What::Date) };
+        for text in ["", " ", "Hola", "100 % %H", "a long text that will never fit in one line of the screen"] {
+            let ([x, y, w, h], _) = text_place(text, &s);
+            assert!(x >= 0 && y >= 0 && x + w <= WIDTH as i32 && y + h <= HEIGHT as i32, "{text}");
+            let img = text_image(text, &s);
+            assert_eq!(img.pixels().any(|p| p[3] != 0), !text.trim().is_empty(), "{text}");
+            let out = img.enumerate_pixels().find(|(px, py, p)| p[3] != 0 && !((x..x + w).contains(&(*px as i32)) && (y..y + h).contains(&(*py as i32))));
+            assert_eq!(out, None, "{text}");
         }
     }
 
@@ -1402,13 +1423,11 @@ mod tests {
         };
         println!("{} fonts in {:?}", list.len(), t.elapsed());
         for name in list {
-            for size in [60, 100, 400] {
-                let d = crate::ownface::Design { font: name.clone(), size: [size; 3], ..Default::default() };
-                for p in &face_clock(&d, &[Frame::black()], 100).pictures {
-                    assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{name} {size}: field {}", p.field);
-                }
+            for times in [60, 100, 400] {
+                let d = face(times, |s| s.font = name.clone());
+                check_places(&face_clock(&d, &[Frame::black()], 100), name);
                 if let Ok(dir) = std::env::var("CLOCK_PNG") {
-                    std::fs::write(format!("{dir}/font {name} {size}.png"), face_frames(&d, &[Frame::solid(40, 80, 200)], &at(23, 48, 0))[0].png()).unwrap();
+                    std::fs::write(format!("{dir}/font {name} {times}.png"), face_frames(&d, &[Frame::solid(40, 80, 200)], &at(23, 48, 0))[0].png()).unwrap();
                 }
             }
         }

@@ -5,6 +5,7 @@
 use crate::api::{Fit, FolderItemView, GalleryFilter, GalleryItemView, NRect};
 use crate::frame::Frame;
 use crate::media;
+use crate::ownface::{self, Live};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -33,6 +34,18 @@ pub struct Entry {
     pub width: u32,
     pub height: u32,
     pub settings: Option<ItemSettings>,
+    /// what the speaker draws over it
+    pub live: Vec<Live>,
+}
+
+/// A work with layers, flattened.
+pub struct NewWork {
+    pub id: String,
+    pub name: String,
+    pub png: Vec<u8>,
+    pub frames: u32,
+    pub thumb: Frame,
+    pub live: Vec<Live>,
 }
 
 pub struct Gallery {
@@ -105,17 +118,23 @@ fn load_png(path: &Path) -> Option<Frame> {
 
 /// Thumbnail of a file "as on the device": its settings or the defaults (5:4 crop, pixel art
 /// when it fits the screen). Only the first frame is decoded.
-pub fn render_file(path: &Path, settings: Option<ItemSettings>) -> Option<Frame> {
+pub fn render_file(path: &Path, settings: Option<ItemSettings>, live: &[Live]) -> Option<Frame> {
     let a = media::load(path, 1).ok()?;
     let src = a.frames.first()?;
-    Some(match settings {
-        Some(s) => media::render(src, s.crop, s.fit, s.pixel_art),
-        None => media::render(src, media::default_crop(a.width, a.height), Fit::Crop, media::auto_pixel_art(a.width, a.height)),
-    })
+    let s = settings.unwrap_or(ItemSettings::of(a.width, a.height));
+    let still = media::render(src, s.crop, s.fit, s.pixel_art);
+    Some(if live.is_empty() { still } else { ownface::thumb(live, still) })
 }
 
-/// `source` of what was drawn here.
-const DESIGN: &str = "design";
+impl ItemSettings {
+    /// Fills the screen; pixel art when it fits in it.
+    pub fn of(width: u32, height: u32) -> Self {
+        ItemSettings { fit: Fit::Crop, pixel_art: media::auto_pixel_art(width, height), crop: media::default_crop(width, height) }
+    }
+}
+
+/// `source` of what has layers.
+const WORK: &str = "work";
 
 impl Gallery {
     pub fn default_dir() -> PathBuf {
@@ -172,6 +191,7 @@ impl Gallery {
                 frames: o.get("frames").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32,
                 width: o.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                 height: o.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                live: o.get("live").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
                 id,
                 file,
                 settings,
@@ -192,6 +212,9 @@ impl Gallery {
                 });
                 if let Some(t) = ts(&e.last_sent) {
                     o["lastSent"] = json!(t);
+                }
+                if !e.live.is_empty() {
+                    o["live"] = json!(e.live);
                 }
                 if let Some(s) = e.settings {
                     o["settings"] = json!({
@@ -299,27 +322,47 @@ impl Gallery {
                 width,
                 height,
                 settings: None,
+                live: Vec::new(),
             },
         );
         self.dirty = true;
         Some(id)
     }
 
-    /// Adds a drawing. It takes the place of `replaces` when that is a drawing of the same name;
-    /// then the second value tells it.
-    pub fn add_design(&mut self, path: &Path, replaces: Option<&str>) -> Option<(String, bool)> {
-        let known = self.items.len();
-        let id = self.add(path, None)?;
-        if self.items.len() > known {
-            self.items[0].source = DESIGN.into();
+    /// Adds a work, or changes it when it is there. It takes the place of `replaces`.
+    pub fn put_work(&mut self, w: NewWork, replaces: Option<&str>) -> Result<(), String> {
+        let file = format!("{}.png", w.id);
+        let tmp = self.dir.join(format!("{file}.tmp"));
+        std::fs::create_dir_all(self.dir.join("thumbs")).and_then(|_| std::fs::write(&tmp, &w.png)).and_then(|_| std::fs::rename(&tmp, self.dir.join(&file))).map_err(|e| e.to_string())?;
+        let old = replaces.filter(|r| *r != w.id).and_then(|r| self.index_of(r));
+        let was = self.index_of(&w.id).or(old).map(|i| self.items[i].clone());
+        let (width, height) = (crate::frame::WIDTH as u32, crate::frame::HEIGHT as u32);
+        let new = Entry {
+            id: w.id.clone(),
+            file,
+            name: w.name,
+            source: WORK.into(),
+            added: was.as_ref().map_or(Some(Utc::now()), |e| e.added),
+            last_sent: was.as_ref().and_then(|e| e.last_sent),
+            sent: was.as_ref().map_or(0, |e| e.sent),
+            favorite: was.as_ref().is_some_and(|e| e.favorite),
+            frames: w.frames,
+            width,
+            height,
+            settings: Some(ItemSettings::of(width, height)),
+            live: w.live,
+        };
+        match self.index_of(&w.id) {
+            Some(i) => self.items[i] = new,
+            None => self.items.insert(old.unwrap_or(0), new),
         }
-        let new = self.entry(&id)?.clone();
-        let old = replaces.filter(|r| *r != id).and_then(|r| self.entry(r)).filter(|e| e.source == DESIGN && e.name == new.name).cloned();
-        if let Some(e) = &old {
-            self.set_favorite(&id, e.favorite || new.favorite);
-            self.remove(&e.id);
+        if let Some(r) = replaces.filter(|_| old.is_some()) {
+            self.remove(r);
         }
-        Some((id, old.is_some()))
+        self.thumbs.insert(w.id.clone(), w.thumb.clone());
+        self.pending_thumbs.insert(w.id, w.thumb);
+        self.dirty = true;
+        Ok(())
     }
 
     /// Stores the settings; a new thumbnail is written on the next flush when they changed
@@ -354,6 +397,9 @@ impl Gallery {
             let _ = std::fs::remove_file(&file);
         }
         let _ = std::fs::remove_file(self.thumb_path(id));
+        if self.items[i].source == WORK {
+            let _ = std::fs::remove_file(crate::layers::path(&self.dir, id));
+        }
         self.pending_thumbs.remove(id);
         self.thumbs.remove(id);
         self.items.remove(i);
@@ -401,11 +447,11 @@ impl Gallery {
     }
 
     /// Ids whose thumbnail does not exist yet (rendered lazily with default settings).
-    pub fn missing_thumbs(&self) -> Vec<(String, PathBuf, Option<ItemSettings>)> {
+    pub fn missing_thumbs(&self) -> Vec<(String, PathBuf, Option<ItemSettings>, Vec<Live>)> {
         self.items
             .iter()
             .filter(|e| !self.thumbs.contains_key(&e.id) && !self.thumb_path(&e.id).exists())
-            .map(|e| (e.id.clone(), self.dir.join(&e.file), e.settings))
+            .map(|e| (e.id.clone(), self.dir.join(&e.file), e.settings, e.live.clone()))
             .collect()
     }
 
@@ -510,6 +556,9 @@ impl Gallery {
                 frames: e.frames,
                 sent: e.sent,
                 favorite: e.favorite,
+                work: e.source == WORK,
+                clock: !e.live.is_empty(),
+                settings: e.settings,
                 thumb: self.thumbs.get(&e.id).cloned(),
             })
             .collect()
@@ -533,8 +582,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_drawing_replaces_only_itself() {
-        let root = std::env::temp_dir().join(format!("minitoo-designs-{}", std::process::id()));
+    fn works_replace_what_they_were_made_from() {
+        let root = std::env::temp_dir().join(format!("minitoo-gallery-works-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut g = Gallery::open(root.join("gallery"));
@@ -544,18 +593,21 @@ mod tests {
             p
         };
         let photo = g.add(&file("a.png", 1), None).unwrap();
-        let (a, replaced) = g.add_design(&file("a.png", 2), Some(&photo)).unwrap();
-        assert!(!replaced && a == hash(&std::fs::read(root.join("a.png")).unwrap()));
-        g.set_favorite(&a, true);
-        let (b, replaced) = g.add_design(&file("a.png", 3), Some(&a)).unwrap();
-        assert!(replaced && g.entry(&a).is_none() && g.entry(&b).unwrap().favorite);
-        assert!(!g.add_design(&file("other.png", 4), Some(&b)).unwrap().1);
-        assert_eq!(g.items().len(), 3);
-        let mut d = crate::design::Design::new("d".into());
-        d.add_frame(true);
-        std::fs::write(root.join("d.png"), d.png().unwrap()).unwrap();
-        let (id, _) = g.add_design(&root.join("d.png"), None).unwrap();
-        assert_eq!((g.entry(&id).unwrap().frames, g.entry(&b).unwrap().frames), (2, 1));
+        g.add(&file("b.png", 2), None).unwrap();
+        g.set_favorite(&photo, true);
+        let work = |name: &str, live: Vec<Live>| NewWork { id: "w".into(), name: name.into(), png: Frame::solid(7, 7, 7).png(), frames: 1, thumb: Frame::solid(8, 8, 8), live };
+        g.put_work(work("one", vec![]), Some(&photo)).unwrap();
+        assert_eq!(g.items().iter().map(|e| e.id.as_str()).skip(1).collect::<Vec<_>>(), ["w"], "in its place");
+        let e = g.entry("w").unwrap();
+        assert!(e.favorite && e.live.is_empty());
+        let live = vec![Live { what: ownface::What::Time, style: ownface::Style::of(ownface::What::Time) }];
+        g.put_work(work("two", live.clone()), Some("w")).unwrap();
+        g.flush();
+        let mut g = Gallery::open(root.join("gallery"));
+        let e = g.entry("w").unwrap();
+        assert_eq!((g.items().len(), e.name.as_str(), &e.live), (2, "two", &live));
+        assert_eq!(g.thumb("w").unwrap().pixel(0, 0), [8, 8, 8]);
+        assert!(g.view_items().iter().any(|i| i.work && i.clock));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -25,7 +25,7 @@ pub mod platform;
 pub mod transport;
 pub mod worker;
 pub mod media;
-pub mod design;
+pub mod layers;
 pub mod gallery;
 pub mod http;
 pub mod rotation;

@@ -2,22 +2,21 @@
 
 mod claude;
 mod community;
-mod design;
+mod editor;
 mod faces;
 mod device;
-mod image;
 pub(crate) mod modes;
 mod screen;
 mod settings;
 
 use super::{Cx, nav, widgets as w};
+use crate::api::{Command, CoreHandle};
 use crate::ui;
 use egui::{Align, Layout, Rect, Ui, UiBuilder};
 use std::path::PathBuf;
 
 #[derive(Default)]
 pub struct Pages {
-    image: image::State,
     screen: screen::State,
     modes: modes::State,
     studio: modes::State,
@@ -26,7 +25,7 @@ pub struct Pages {
     device: device::State,
     settings: settings::State,
     community: community::State,
-    design: design::State,
+    editor: editor::State,
     faces: faces::State,
 }
 
@@ -43,10 +42,14 @@ const TABS: [(usize, &str); 9] = [
     (ui::CLAUDE_PAGE, "nav.claude"),
 ];
 
-/// What the user makes, under «My faces».
-const OWN: [(usize, &str, &str); 3] = [(ui::FACES_PAGE, "nav.clocks", "clock"), (ui::IMAGE_PAGE, "nav.image", "image"), (ui::DESIGN_PAGE, "nav.design", "pencil")];
-
 impl Pages {
+    /// Files dropped on the window: to the open work, or to the gallery.
+    pub fn dropped(&mut self, ctx: &egui::Context, core: &CoreHandle, paths: Vec<PathBuf>) {
+        if !self.editor.add_files(ctx, paths.clone()) {
+            core.send(Command::AddPaths(paths));
+        }
+    }
+
     /// Returns the page to go to.
     pub fn show(&mut self, ui: &mut Ui, cx: &mut Cx, page: usize) -> Option<usize> {
         let view = nav::VIEWS[nav::view_of(page)].pages;
@@ -57,17 +60,10 @@ impl Pages {
             let top = Rect::from_min_max(rect.min + egui::vec2(20.0, 20.0), rect.max - egui::vec2(20.0, 0.0));
             let bottom = area(ui, top, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
-                let own = OWN.iter().position(|o| o.0 == page);
                 let current = tabs.iter().position(|t| t.0 == page).unwrap_or(0);
                 let names: Vec<_> = tabs.iter().map(|t| (tr!(t.1), None)).collect();
                 if let Some(i) = w::tabs(ui, &names, current) {
                     go = Some(tabs[i].0);
-                }
-                if let Some(own) = own {
-                    let keys = OWN.iter().enumerate().map(|(i, (_, name, icon))| w::Key::new(tr!(*name)).icon(icon).flat().checked(i == own)).collect();
-                    if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
-                        go = Some(OWN[i].0);
-                    }
                 }
                 ui.min_rect().bottom()
             });
@@ -78,15 +74,13 @@ impl Pages {
         let ui = &mut child;
         ui.shrink_clip_rect(rect);
         match page {
-            ui::IMAGE_PAGE => image::show(ui, cx, &mut self.image),
             ui::SCREEN_PAGE => screen::show(ui, cx, &mut self.screen),
             ui::MODES_PAGE => modes::show(ui, cx, &mut self.modes, modes::Kind::Interactive),
             ui::STUDIO_PAGE => modes::show(ui, cx, &mut self.studio, modes::Kind::Studio),
             ui::RULES_PAGE => modes::show(ui, cx, &mut self.rules, modes::Kind::Rules),
             ui::CLAUDE_PAGE => claude::show(ui, cx, &mut self.claude),
             ui::COMMUNITY_PAGE => community::show(ui, cx, &mut self.community),
-            ui::DESIGN_PAGE => design::show(ui, cx, &mut self.design),
-            ui::FACES_PAGE => faces::own(ui, cx, &mut self.faces),
+            ui::FACES_PAGE => faces::own(ui, cx, &mut self.editor),
             ui::STORE_PAGE => faces::store(ui, cx, &mut self.faces),
             ui::FAVORITES_PAGE => faces::favorites(ui, cx, &mut self.faces),
             ui::DEVICE_PAGE => device::show(ui, cx, &mut self.device),
