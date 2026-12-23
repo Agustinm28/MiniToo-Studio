@@ -459,7 +459,11 @@ pub mod capture {
                 move |data: &[T], _: &cpal::InputCallbackInfo| {
                     ring.lock().push_interleaved(data.iter().map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s)), channels);
                 },
-                move |e| on_error(tr!("visualizer.err.capture", error = e)),
+                move |e: cpal::Error| match e.kind() {
+                    // the sound goes on: a gap, no real-time priority, another device
+                    cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => log::debug!("capture: {e}"),
+                    _ => on_error(tr!("visualizer.err.capture", error = e)),
+                },
                 None,
             )
             .map_err(|e| tr!("visualizer.err.capture", error = e))
