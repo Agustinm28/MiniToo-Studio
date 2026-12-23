@@ -6,6 +6,7 @@ pub mod i18n;
 pub mod canvas;
 pub mod color;
 pub mod community;
+pub mod watchfaces;
 pub mod fonts;
 pub mod frame;
 pub mod gif;

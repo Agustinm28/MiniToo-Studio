@@ -39,6 +39,9 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
 - 🌐 **Community.** Search and browse the works of the Divoom community without an account, always
   with their author, and send one to the speaker or keep it in the gallery. The service is not
   official and may change; encrypted works are left out.
+- 🕰️ **Faces.** Clocks of Divoom's store, with favorites, written to the speaker's memory. Needs a
+  Divoom account (e-mail and password) and a speaker connected once to the phone app. Faces with
+  weather get a five-day forecast for the city of the clock.
 - ✏️ **Drawing.** Pixel art at 40×32, 80×64 or 160×128 points: pencil, eraser, fill, colour picker,
   undo, and up to 92 frames with a live preview. Any picture of the gallery opens as a drawing.
 - 🖥️ **Screen mirroring.** Pick a monitor or a window through the desktop portal and stream an
@@ -217,6 +220,7 @@ src/
   app.rs        the controller: what is on screen, Claude, lock, rotation, mirroring, HTTP routes
   api.rs        core ↔ UI contract: an immutable Snapshot plus Commands
   live/         live modes on top of a shared LiveMode contract
+  watchfaces.rs clock faces of Divoom's store
   faces.rs      Claude scenes, drawn pixel by pixel on a 40×32 grid
   platform/     screen capture (portal + PipeWire), notifications, lock, BlueZ, tray, icons
   ui/           the egui interface

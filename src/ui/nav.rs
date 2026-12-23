@@ -13,7 +13,7 @@ pub struct NavOut {
 }
 
 /// The places of the pages in the column, by their numbers in `PAGES`.
-const ORDER: [usize; super::PAGE_COUNT] = [0, 6, 7, 1, 2, 3, 4, 5];
+const ORDER: [usize; super::PAGE_COUNT] = [0, 6, 8, 7, 1, 2, 3, 4, 5];
 
 /// Pages: (title key, subtitle key, icon). Texts go through `tr!` where they are shown.
 /// The number of the current one is kept in the settings: new pages go at the end.
@@ -26,6 +26,7 @@ pub const PAGES: [(&str, &str, &str); super::PAGE_COUNT] = [
     ("nav.settings", "nav.settings_sub", "settings"),
     ("nav.community", "nav.community_sub", "search"),
     ("nav.design", "nav.design_sub", "pencil"),
+    ("nav.faces", "nav.faces_sub", "clock"),
 ];
 
 fn page_mode(i: usize) -> Option<DisplayMode> {

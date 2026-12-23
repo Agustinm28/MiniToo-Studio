@@ -5,6 +5,7 @@
 
 use crate::api::*;
 use crate::community;
+use crate::watchfaces;
 use crate::claude::{self, ClaudeMonitor, ClaudeState};
 use crate::faces;
 use crate::frame::{Content, Frame};
@@ -57,6 +58,8 @@ pub enum TimerKind {
     UsbCheck,
     ListenEnd,
     Volume,
+    /// the forecast the speaker keeps
+    Weather,
     #[cfg(windows)]
     Foreground,
 }
@@ -144,6 +147,8 @@ pub enum Msg {
     FolderThumb(PathBuf, Option<Frame>),
     /// the number of the listing it belongs to
     Community(u64, community::Event),
+    Watchfaces(u64, watchfaces::Event),
+    SpeakerWeather(Result<crate::live::clock::SpeakerWeather, String>),
     ImageLoaded { req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, then: AfterLoad },
     Rendered { req: u64, key: RenderKey, frames: Vec<Frame>, speed: u32, send: bool },
     PortalRestart(Result<(), String>),
@@ -297,6 +302,14 @@ pub struct Controller {
     http: reqwest::Client,
     community: Arc<community::View>,
     community_serial: u64,
+    watchfaces: Arc<watchfaces::View>,
+    watchfaces_serial: u64,
+    account: Option<watchfaces::Account>,
+    speaker_id: Option<watchfaces::Speaker>,
+    /// the face of the store shown in place of our content, and its picture
+    watchface: Option<(i64, String, Option<Frame>)>,
+    /// the speaker already got the files of this face
+    watchface_tried: bool,
     /// downloads of the current listing
     community_task: Option<tokio::task::JoinHandle<()>>,
     gallery: Gallery,
@@ -577,6 +590,15 @@ impl Controller {
             http,
             community: Arc::new(community::View { fit: Fit::from_i64(settings.int_in("community/fit", 0, 0, 2)), ..Default::default() }),
             community_serial: 0,
+            watchfaces: Arc::default(),
+            watchfaces_serial: 0,
+            account: {
+                let (user, token) = (settings.int("faces/userId", 0), settings.int("faces/token", 0));
+                (user != 0 && token != 0).then_some(watchfaces::Account { user, token })
+            },
+            speaker_id: None,
+            watchface: None,
+            watchface_tried: false,
             community_task: None,
             gallery,
             gallery_view: Arc::new(Vec::new()),
@@ -935,6 +957,20 @@ impl Controller {
                 }
             }
             Msg::Community(serial, ev) => self.community_event(serial, ev),
+            Msg::Watchfaces(serial, ev) => self.watchfaces_event(serial, ev),
+            Msg::SpeakerWeather(r) => {
+                let again = match r {
+                    Ok(w) => {
+                        if self.conn == Conn::Connected {
+                            self.command_bytes(0x5f, w.now);
+                            self.command_bytes(0x5d, w.forecast);
+                        }
+                        60
+                    }
+                    Err(_) => 5,
+                };
+                self.start_timer(TimerKind::Weather, again * 60_000);
+            }
             Msg::ImageLoaded { req, path, result, then } => self.image_loaded(req, path, result, then),
             Msg::Rendered { req, key, frames, speed, send } => self.rendered(req, key, frames, speed, send),
             Msg::PortalRestart(r) => {
@@ -1029,6 +1065,7 @@ impl Controller {
                 self.start_timer(TimerKind::Volume, 1000);
             }
             TimerKind::Redraw => self.restore_content(),
+            TimerKind::Weather => self.send_weather(),
             TimerKind::SourceAsk => {
                 #[cfg(windows)]
                 {
@@ -1172,6 +1209,7 @@ impl Controller {
                         self.usb_check = !lately && self.sound_route.usb != Some(false) && self.settings.bool("device/usbSeen", false);
                     }
                     self.query_device_info();
+                    self.start_timer(TimerKind::Weather, 3000);
                     self.sync_alarms();
                     // the speaker keeps whatever brightness it had (say, the lock-screen 15% of an
                     // app that quit while locked): set ours
@@ -1183,6 +1221,7 @@ impl Controller {
             }
             WorkerEvent::Log(l) => self.add_log(l),
             WorkerEvent::MediaSent { id, bytes, frames, ms, ok } => self.on_media_sent(id, bytes, frames, ms, ok),
+            WorkerEvent::ClockSaved { name, ok } if name.starts_with("face ") => self.watchface_saved(&name, ok),
             WorkerEvent::ClockSaved { name, ok } => {
                 if ok {
                     self.settings.set_string("clock/onSpeaker", &format!("{name} {}", self.mac));
@@ -1471,6 +1510,20 @@ impl Controller {
                         self.set_info(&format!("json:{command}"), o);
                     }
                 }
+            }
+            // its number and password in Divoom's service: not for the log nor for `/device`
+            0xbd if byte(0) == 0x2b => {
+                interesting = false;
+                if let Some(b) = f.data.get(1..9) {
+                    let number = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+                    self.speaker_id = Some((number(0), number(4))).filter(|s| s.0 != 0);
+                    Arc::make_mut(&mut self.watchfaces).speaker = self.speaker_id.is_some();
+                }
+            }
+            // "I do not have this clock"
+            0xbd if byte(0) == 0x2a => {
+                let asked = f.data.get(1..5).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64);
+                self.watchface_install(asked);
             }
             0xbd => {
                 if byte(0) == 0x13 {
@@ -1939,6 +1992,7 @@ impl Controller {
         let level = self.zstd_level();
         match self.mode {
             DisplayMode::Screen => self.set_screen_paused(false),
+            DisplayMode::Idle if self.watchface.is_some() => self.select_watchface(),
             DisplayMode::Idle => {
                 if let Some(c) = self.idle_content.clone() {
                     self.submit(c.frames, c.speed, level, ColorDepth::Full, false);
@@ -1973,6 +2027,7 @@ impl Controller {
     // ------------------------------------------------------------------ modes
 
     fn set_mode(&mut self, m: DisplayMode) {
+        self.watchface = None;
         if m != DisplayMode::Live {
             if self.rotation.stop() {
                 self.settings.set_bool("live/rotationOnStart", false);
@@ -2780,6 +2835,220 @@ impl Controller {
         }
     }
 
+    // ------------------------------------------------------------------ faces of the store
+
+    fn watchfaces_sink(&self) -> impl Fn(watchfaces::Event) + Clone + Send + 'static {
+        let (tx, serial) = (self.tx.clone(), self.watchfaces_serial);
+        move |e| {
+            let _ = tx.send(Msg::Watchfaces(serial, e));
+        }
+    }
+
+    fn favorite_faces(&self) -> Vec<community::Art> {
+        watchfaces::read_favorites(&self.settings.string("faces/favorites", ""))
+    }
+
+    /// The faces with weather take it from the speaker, which keeps five days of it.
+    fn send_weather(&mut self) {
+        if self.conn != Conn::Connected {
+            return; // done on connection
+        }
+        let Some(city) = crate::live::clock::saved_city(&self.settings) else { return };
+        let (http, tx) = (self.http.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let _ = tx.send(Msg::SpeakerWeather(crate::live::clock::speaker_weather(&http, &city).await));
+        });
+    }
+
+    fn watchfaces_view(&self) -> Arc<watchfaces::View> {
+        let shown = self.watchface.as_ref().map(|w| w.0);
+        let favorites: Vec<i64> = self.favorite_faces().iter().map(|f| f.id).collect();
+        let city = crate::live::clock::saved_city(&self.settings).map(|c| c.name);
+        let v = &self.watchfaces;
+        if v.signed_in == self.account.is_some() && v.shown == shown && v.favorites == favorites && v.city == city {
+            return self.watchfaces.clone();
+        }
+        Arc::new(watchfaces::View { signed_in: self.account.is_some(), shown, favorites, city, ..(*self.watchfaces).clone() })
+    }
+
+    /// Answers to earlier requests no longer count.
+    fn faces_reset(&mut self) {
+        self.watchfaces_serial += 1;
+        self.watchfaces = Arc::new(watchfaces::View { speaker: self.speaker_id.is_some(), ..Default::default() });
+    }
+
+    fn faces_sign_out(&mut self) {
+        self.account = None;
+        self.settings.remove("faces/userId");
+        self.settings.remove("faces/token");
+        self.faces_reset();
+    }
+
+    fn faces_load(&mut self) {
+        if self.speaker_id.is_none() {
+            self.command_bytes(0xbd, vec![0x2b, 0x00]); // the phone may have given it one by now
+        }
+        let (Some(a), Some(s)) = (self.account, self.speaker_id) else { return };
+        if self.watchfaces.waiting {
+            return;
+        }
+        self.faces_reset();
+        Arc::make_mut(&mut self.watchfaces).waiting = true;
+        let (http, send) = (self.http.clone(), self.watchfaces_sink());
+        self.rt.spawn(async move {
+            send(match watchfaces::classes(&http, a, s).await {
+                Err(watchfaces::Refusal::Expired) => watchfaces::Event::Expired,
+                r => watchfaces::Event::Classes(r.map_err(String::from)),
+            });
+        });
+    }
+
+    fn faces_class(&mut self, id: i64) {
+        self.watchfaces_serial += 1;
+        let view = Arc::make_mut(&mut self.watchfaces);
+        let busy = view.store.busy;
+        view.store = community::View::new(community::Query { category: id as u32, ..Default::default() }, Fit::Crop);
+        view.store.busy = busy;
+        self.faces_more();
+    }
+
+    fn faces_more(&mut self) {
+        let (Some(a), Some(s)) = (self.account, self.speaker_id) else { return };
+        let view = Arc::make_mut(&mut self.watchfaces);
+        let class = view.store.query.category;
+        let Some(from) = view.store.next() else { return };
+        let send = self.watchfaces_sink();
+        if class == watchfaces::FAVORITES {
+            let items = if from == 0 { self.favorite_faces() } else { Vec::new() };
+            return send(watchfaces::Event::Store(community::Event::Page(Ok(community::Page { items, more: false }))));
+        }
+        let http = self.http.clone();
+        self.rt.spawn(async move {
+            send(match watchfaces::list(&http, a, s, class, from).await {
+                Err(watchfaces::Refusal::Expired) => watchfaces::Event::Expired,
+                r => watchfaces::Event::Store(community::Event::Page(r.map_err(String::from))),
+            });
+        });
+    }
+
+    fn faces_error(&mut self, e: String) {
+        self.add_log(e.clone());
+        let store = &mut Arc::make_mut(&mut self.watchfaces).store;
+        store.busy = None;
+        store.error = Some(e);
+    }
+
+    /// The speaker shows a face it has at once and asks for one it does not.
+    fn watchface_show(&mut self, id: i64) {
+        if self.conn != Conn::Connected {
+            return self.faces_error(tr!("faces.no_link").into());
+        }
+        let Some(face) = self.watchfaces.store.items.iter().find(|f| f.id == id) else { return };
+        let face = (id, face.name.clone(), face.thumb.as_ref().map(|t| t.0.clone()));
+        if self.watchfaces.store.busy.is_some() {
+            return;
+        }
+        Arc::make_mut(&mut self.watchfaces).store.error = None;
+        self.set_streaming(false);
+        self.interrupted = false;
+        self.set_mode(DisplayMode::Idle);
+        self.watchface = Some(face);
+        self.watchface_tried = false;
+        self.restore_content();
+    }
+
+    fn select_watchface(&mut self) {
+        let Some((id, _, picture)) = self.watchface.clone() else { return };
+        self.send_json(json!({"Command": "Channel/SetClockSelectId", "ClockId": id}));
+        if !self.screen_sent {
+            self.send_screen(false);
+        }
+        self.own_clock_shown = false;
+        if let Some(f) = picture {
+            self.mirror = Anim { frames: Arc::new(vec![f]), speed: 1000, revision: self.mirror.revision + 1 };
+        }
+    }
+
+    fn watchface_install(&mut self, asked: Option<i64>) {
+        let Some(id) = self.watchface.as_ref().map(|w| w.0).filter(|id| asked == Some(*id)) else { return };
+        if self.watchfaces.store.busy.is_some() {
+            return; // it asks twice
+        }
+        if self.watchface_tried {
+            return self.faces_error(tr!("faces.not_taken").into());
+        }
+        let (Some(a), Some(s)) = (self.account, self.speaker_id) else { return };
+        self.watchface_tried = true;
+        Arc::make_mut(&mut self.watchfaces).store.busy = Some(id);
+        let (http, send) = (self.http.clone(), self.watchfaces_sink());
+        self.rt.spawn(async move {
+            send(match watchfaces::fetch(&http, a, s, id).await {
+                Err(watchfaces::Refusal::Expired) => watchfaces::Event::Expired,
+                r => watchfaces::Event::Files(id, r.map_err(String::from)),
+            });
+        });
+    }
+
+    fn watchface_saved(&mut self, name: &str, ok: bool) {
+        Arc::make_mut(&mut self.watchfaces).store.busy = None;
+        if !ok {
+            return self.faces_error(tr!("faces.not_taken").into());
+        }
+        if self.watchface.as_ref().is_some_and(|w| watchfaces::saved_name(w.0) == name) {
+            self.restore_content();
+        }
+    }
+
+    fn watchfaces_event(&mut self, serial: u64, ev: watchfaces::Event) {
+        let current = serial == self.watchfaces_serial;
+        match ev {
+            watchfaces::Event::Files(_, Ok(files)) if self.account.is_some() => self.worker.save_clock(files),
+            watchfaces::Event::Files(_, Err(e)) => self.faces_error(e),
+            watchfaces::Event::Expired if self.account.is_some() => {
+                self.faces_sign_out();
+                self.faces_error(tr!("faces.expired").into());
+            }
+            watchfaces::Event::SignedIn(r) if current => {
+                Arc::make_mut(&mut self.watchfaces).waiting = false;
+                match r {
+                    Ok(a) => {
+                        self.settings.set_int("faces/userId", a.user);
+                        self.settings.set_int("faces/token", a.token);
+                        self.account = Some(a);
+                        self.faces_load();
+                    }
+                    Err(e) => self.faces_error(e),
+                }
+            }
+            watchfaces::Event::Classes(r) if current => {
+                Arc::make_mut(&mut self.watchfaces).waiting = false;
+                match r {
+                    Ok(list) => {
+                        let first = list.first().map(|c| c.id);
+                        Arc::make_mut(&mut self.watchfaces).classes = list;
+                        if let Some(id) = first {
+                            self.faces_class(id);
+                        }
+                    }
+                    Err(e) => self.faces_error(e),
+                }
+            }
+            watchfaces::Event::Store(community::Event::Page(p)) if current => {
+                let new = Arc::make_mut(&mut self.watchfaces).store.add(p);
+                let (http, send) = (self.http.clone(), self.watchfaces_sink());
+                self.rt.spawn(community::thumbs(http, new, move |e| send(watchfaces::Event::Store(e))));
+            }
+            // a face whose picture we cannot read still has its name
+            watchfaces::Event::Store(community::Event::Thumb(id, thumb)) if current => {
+                if thumb.is_none() {
+                    self.add_log(tr!("faces.no_picture", id = id));
+                }
+                Arc::make_mut(&mut self.watchfaces).store.downloaded(id, Some(thumb.unwrap_or_else(|| (Frame::black(), 1))));
+            }
+            _ => {}
+        }
+    }
+
     fn design_save(&mut self, png: &[u8], name: &str, replaces: Option<String>, send: bool) -> Result<(), String> {
         let name = community::clean(name);
         let path = community::temp_file(&format!("{}.png", if name.is_empty() { "MiniToo" } else { &name }), png)?;
@@ -3081,6 +3350,7 @@ impl Controller {
                 | Command::GallerySend(_)
                 | Command::FolderSend(_)
                 | Command::CommunityGet(_, true)
+                | Command::FaceShow(_)
                 | Command::DesignSave { send: true, .. }
                 | Command::Builtin(_)
                 | Command::Scoreboard { .. }
@@ -3475,6 +3745,28 @@ impl Controller {
                 self.community_more();
             }
             Command::CommunityMore => self.community_more(),
+            Command::FacesSignIn { email, password } => {
+                let view = Arc::make_mut(&mut self.watchfaces);
+                if !view.waiting {
+                    view.waiting = true;
+                    view.store.error = None;
+                    let (http, send) = (self.http.clone(), self.watchfaces_sink());
+                    self.rt.spawn(async move { send(watchfaces::Event::SignedIn(watchfaces::sign_in(&http, email.trim(), &password).await)) });
+                }
+            }
+            Command::FacesSignOut => self.faces_sign_out(),
+            Command::FacesLoad => self.faces_load(),
+            Command::FacesClass(id) => self.faces_class(id),
+            Command::FacesMore => self.faces_more(),
+            Command::FaceShow(id) => self.watchface_show(id),
+            Command::FaceFavorite(id, on) => {
+                let mut list = self.favorite_faces();
+                list.retain(|f| f.id != id);
+                if let Some(f) = self.watchfaces.store.items.iter().find(|f| on && f.id == id) {
+                    list.insert(0, f.clone());
+                }
+                self.settings.set_string("faces/favorites", &watchfaces::write_favorites(&list));
+            }
             Command::CommunityFit(f) => {
                 Arc::make_mut(&mut self.community).fit = f;
                 self.settings.set_int("community/fit", f as i64);
@@ -3525,6 +3817,9 @@ impl Controller {
             Command::StopLive => self.stop_live(),
             Command::Mode(id, cmd) => {
                 if let Some(id) = self.modes.static_id(&id) {
+                    if matches!(cmd, crate::live::ModeCommand::ClockPickCity(_)) {
+                        self.start_timer(TimerKind::Weather, 1000);
+                    }
                     let sessions = self.claude.sessions();
                     let fx = self.modes.command(id, cmd, &mut self.settings, &sessions);
                     self.handle_fx(id, fx);
@@ -3968,7 +4263,7 @@ impl Controller {
         let mode_text = match self.mode {
             _ if rule_title.is_some() => rule_title.unwrap_or_default(),
             DisplayMode::Live => self.active_live.and_then(|id| self.modes.get(id)).map(|s| s.mode.title()).unwrap_or(tr!("app.mode.live")),
-            DisplayMode::Idle => tr!("app.on_screen.idle"),
+            DisplayMode::Idle => self.watchface.as_ref().map_or(tr!("app.on_screen.idle"), |(_, name, _)| name),
             DisplayMode::Image => tr!("app.mode.image"),
             DisplayMode::Screen => tr!("app.mode.screen"),
             DisplayMode::Claude => tr!("app.mode.claude"),
@@ -4059,6 +4354,7 @@ impl Controller {
                 error: self.image_error.clone(),
             },
             community: self.community.clone(),
+            watchfaces: self.watchfaces_view(),
             screen: ScreenState {
                 status: self.screen.status,
                 has_token: self.screen.restore_token.is_some(),

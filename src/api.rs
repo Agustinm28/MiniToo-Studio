@@ -454,6 +454,7 @@ pub struct Snapshot {
     pub settings: SettingsView,
     pub image: ImageState,
     pub community: Arc<crate::community::View>,
+    pub watchfaces: Arc<crate::watchfaces::View>,
     pub screen: ScreenState,
     pub modes: Vec<ModeInfo>,
     pub rotation: RotationState,
@@ -936,6 +937,15 @@ pub enum Command {
     CommunityFit(Fit),
     /// a work to the gallery and, with `true`, to the speaker
     CommunityGet(i64, bool),
+    // ---- faces of Divoom's store
+    FacesSignIn { email: String, password: crate::watchfaces::Secret },
+    FacesSignOut,
+    /// the categories, and the faces of the first one
+    FacesLoad,
+    FacesClass(i64),
+    FacesMore,
+    FaceShow(i64),
+    FaceFavorite(i64, bool),
     /// A drawing to the gallery, in place of the one it was when it keeps the name; and to the
     /// speaker.
     DesignSave { png: std::sync::Arc<[u8]>, name: String, replaces: Option<String>, send: bool },

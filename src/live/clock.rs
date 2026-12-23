@@ -571,7 +571,7 @@ pub fn format_region(name: &str, fields: &[String]) -> String {
 }
 
 /// The city of the weather, one for all modes.
-pub(super) fn saved_city(s: &Settings) -> Option<City> {
+pub fn saved_city(s: &Settings) -> Option<City> {
     let name = s.opt_string("clock/city").filter(|n| !n.is_empty())?;
     Some(City { name, region: s.string("clock/region", ""), lat: s.float("clock/lat", 0.0), lon: s.float("clock/lon", 0.0) })
 }
@@ -610,6 +610,71 @@ fn net_error(e: reqwest::Error) -> String {
     } else {
         e.to_string()
     }
+}
+
+/// The weather of the next five days as the speaker keeps it for the faces that show it: what it
+/// is now (`0x5f`) and every three hours (`0x5d`), which it goes through by its own clock.
+pub struct SpeakerWeather {
+    pub now: Vec<u8>,
+    pub forecast: Vec<u8>,
+}
+
+/// Values of the forecast, as the official app sends.
+const STEPS: usize = 40;
+
+pub async fn speaker_weather(http: &reqwest::Client, city: &City) -> Result<SpeakerWeather, String> {
+    let url = reqwest::Url::parse_with_params(
+        FORECAST_URL,
+        &[
+            ("latitude", city.lat.to_string().as_str()),
+            ("longitude", city.lon.to_string().as_str()),
+            ("current", "temperature_2m,weather_code,is_day"),
+            ("hourly", "temperature_2m,weather_code,is_day"),
+            ("forecast_days", "7"),
+            ("timezone", "auto"),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let v = http.get(url).send().await.and_then(|r| r.error_for_status()).map_err(net_error)?.json().await.map_err(net_error)?;
+    encode_speaker_weather(&v).ok_or_else(|| tr!("clock.error.reply").to_string())
+}
+
+fn encode_speaker_weather(v: &serde_json::Value) -> Option<SpeakerWeather> {
+    use chrono::Datelike;
+    let pair = |t: f64, code: f64, day: f64| [t.round().clamp(-128.0, 127.0) as i8 as u8, speaker_sky(code as i64, day != 0.0)];
+    let cur = v.get("current")?;
+    let now = |k: &str| cur.get(k)?.as_f64();
+    let hourly = v.get("hourly")?;
+    let at = |k: &str, i: usize| hourly.get(k)?.get(i)?.as_f64();
+    let time = |s: &serde_json::Value| NaiveDateTime::parse_from_str(s.as_str()?, "%Y-%m-%dT%H:%M").ok();
+    let today = time(cur.get("time")?)?;
+    // the hours are those of the city, from its midnight
+    let first = hourly.get("time")?.as_array()?.iter().position(|t| time(t).is_some_and(|t| t.date() == today.date() && t.hour() == today.hour() / 3 * 3))?;
+    let mut forecast = (today.year() as u16).to_le_bytes().to_vec();
+    forecast.extend([today.month() as u8, today.day() as u8, (today.hour() / 3 * 3) as u8, 0, STEPS as u8]);
+    for n in 0..STEPS {
+        let i = first + n * 3;
+        forecast.extend(pair(at("temperature_2m", i)?, at("weather_code", i)?, at("is_day", i)?));
+    }
+    forecast.extend([0; 3]);
+    Some(SpeakerWeather { now: pair(now("temperature_2m")?, now("weather_code")?, now("is_day")?).to_vec(), forecast })
+}
+
+/// WMO weather code → the speaker's: 1 clear, 2 to 4 clouds, 5 storm, 6 rain, 8 snow, 9 fog; nine
+/// more at night.
+fn speaker_sky(code: i64, day: bool) -> u8 {
+    let sky = match code {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        45 | 48 => 9,
+        51..=67 | 80..=82 => 6,
+        71..=77 | 85 | 86 => 8,
+        c if c >= 95 => 5,
+        _ => 3,
+    };
+    if day { sky } else { sky + 9 }
 }
 
 /// Weather of a forecast reply.
@@ -991,6 +1056,22 @@ mod tests {
 
     fn at(h: u32, m: u32, s: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 10, 9).unwrap().and_hms_opt(h, m, s).unwrap()
+    }
+
+    #[test]
+    fn weather_for_the_speaker() {
+        let hours: Vec<String> = (0..168).map(|h| format!("2026-12-{:02}T{:02}:00", 22 + h / 24, h % 24)).collect();
+        let day: Vec<i32> = (0..168).map(|h| (6..20).contains(&(h % 24)) as i32).collect();
+        let temp: Vec<f64> = (0..168).map(|h| h as f64 - 5.4).collect();
+        let v = serde_json::json!({
+            "current": {"time": "2026-12-22T05:45", "temperature_2m": -3.6, "weather_code": 3, "is_day": 0},
+            "hourly": {"time": hours, "temperature_2m": temp, "weather_code": vec![61; 168], "is_day": day},
+        });
+        let w = encode_speaker_weather(&v).unwrap();
+        assert_eq!(w.now, [0xfc, 13]);
+        assert_eq!(w.forecast[..13], [0xea, 0x07, 12, 22, 3, 0, 40, 0xfe, 15, 1, 6, 4, 6]);
+        assert_eq!(w.forecast.len(), 90, "as in the official app");
+        assert!(encode_speaker_weather(&serde_json::json!({"current": {}})).is_none());
     }
 
     #[test]
