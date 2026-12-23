@@ -2,8 +2,8 @@
 //! card and its settings (§8.x), desktop notifications.
 
 use super::area;
-use crate::api::{SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
-use crate::live::{City, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
+use crate::api::{Builtin, GAME_KEYS, SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
+use crate::live::{STUDIO, City, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
 use crate::ui::Cx;
 use crate::ui::pixel::{self, PixStyle};
 use crate::ui::textures;
@@ -11,6 +11,25 @@ use crate::ui::theme::{WHITE, pal};
 use crate::ui::widgets::{self as w, Field, Key, Spin};
 use egui::{Align, Id, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// what only informs, with the rotation
+    Studio,
+    Interactive,
+    /// what happens by itself: notifications and rules
+    Rules,
+}
+
+impl Kind {
+    fn has(self, id: &str) -> bool {
+        match self {
+            Kind::Studio => STUDIO.contains(&id),
+            Kind::Interactive => !STUDIO.contains(&id),
+            Kind::Rules => false,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct State {
@@ -22,11 +41,16 @@ pub struct State {
     repo_input: String,
     token_input: String,
     ignore_input: Option<String>,
+    /// game keys held down on the keyboard, by position in `GAME_KEYS`
+    held: [bool; 6],
 }
 
 const NOTIFY: &str = "notify";
 const RULES: &str = "rules";
 const SYSTEM: &str = "system";
+/// What the speaker runs by itself, after the modes of the app.
+const METER: &str = "meter";
+const GAMES: &str = "games";
 /// room for the scroll bar beside the rows
 const SCROLL_LANE: f32 = 12.0;
 
@@ -44,6 +68,8 @@ pub fn icon_of(id: &str) -> &'static str {
         "visualizer" => "wave",
         RULES => "screen",
         SYSTEM => "power",
+        METER => "wave",
+        GAMES => "game",
         _ => "bell",
     }
 }
@@ -150,7 +176,7 @@ fn mode_row(ui: &mut Ui, cx: &mut Cx, d: &RowData, current: bool) -> (bool, bool
     } else {
         pixel::paint_icon_centered(&painter, thumb.center(), icon_of(d.id), 3, p.text, None);
     }
-    let rotatable = d.mode.is_some();
+    let rotatable = d.mode.is_some() && STUDIO.contains(&d.id);
     let check_rect = Rect::from_min_size(pos2(rect.right() - 4.0 - 28.0, rect.center().y - 14.0), vec2(28.0, 28.0));
     let tx = thumb.right() + 10.0;
     let text_right = if rotatable { check_rect.left() - 6.0 } else { rect.right() - 6.0 };
@@ -165,7 +191,7 @@ fn mode_row(ui: &mut Ui, cx: &mut Cx, d: &RowData, current: bool) -> (bool, bool
     pixel::paint_text(&painter, pos2(tx + 18.0, top), &st.elide(d.title, tw - 18.0), &st, fg);
     painter.galley(pos2(tx, top + th + 3.0), status, p.text_dim);
     let mut toggled = false;
-    if let Some(m) = d.mode {
+    if let Some(m) = d.mode.filter(|_| rotatable) {
         let cresp = ui.interact(check_rect, id.with("rot"), Sense::click());
         let b = Rect::from_min_size(check_rect.center() - vec2(10.0, 10.0), vec2(20.0, 20.0));
         let line = if m.in_rotation {
@@ -185,7 +211,7 @@ fn mode_row(ui: &mut Ui, cx: &mut Cx, d: &RowData, current: bool) -> (bool, bool
     (resp.clicked() && !toggled, toggled)
 }
 
-/// What appears over any mode: compact rows above everything else.
+/// The notifications and the rules: compact rows.
 fn overlays_box(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     let p = pal();
     let snap = cx.snap;
@@ -223,7 +249,7 @@ fn overlays_box(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     });
 }
 
-fn mode_list(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str, rect: Rect) {
+fn mode_list(ui: &mut Ui, cx: &mut Cx, st: &mut State, kind: Kind, selected: &str, rect: Rect) {
     w::paint_panel(ui.painter(), rect);
     let inner = Rect::from_min_max(rect.min + vec2(6.0, 6.0), rect.max - vec2(6.0, 9.0));
     let snap = cx.snap;
@@ -231,10 +257,11 @@ fn mode_list(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str, rect: Rec
         egui::ScrollArea::vertical().id_salt("mode-list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             // the scroll bar has its own lane, as on the other pages
-            if ui.available_height() < snap.modes.len() as f32 * 68.0 {
+            let modes = || snap.modes.iter().filter(|m| kind.has(m.id));
+            if ui.available_height() < (modes().count() + 2) as f32 * 68.0 {
                 ui.set_max_width(ui.available_width() - SCROLL_LANE);
             }
-            for m in &snap.modes {
+            for m in modes() {
                 let live = snap.mode == DisplayMode::Live && snap.live_on_device == Some(m.id);
                 let d = RowData { id: m.id, title: m.title, status: m.status.clone(), mode: Some(m), live };
                 let (clicked, toggled) = mode_row(ui, cx, &d, selected == m.id);
@@ -243,6 +270,14 @@ fn mode_list(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str, rect: Rec
                 }
                 if toggled {
                     cx.send(Command::SetRotationMember(m.id.to_string(), !m.in_rotation));
+                }
+            }
+            if kind == Kind::Interactive {
+                for (id, title, status) in [(METER, tr!("device_page.builtin.noise_meter"), tr!("modes.meter.status")), (GAMES, tr!("modes.games.title"), tr!("modes.games.status"))] {
+                    let d = RowData { id, title, status: status.into(), mode: None, live: false };
+                    if mode_row(ui, cx, &d, selected == id).0 {
+                        st.selected = Some(id.to_string());
+                    }
                 }
             }
         });
@@ -934,11 +969,67 @@ fn system_settings(ui: &mut Ui, cx: &mut Cx) {
     w::hint_small(ui, tr!("modes.system.hint"), 11.0);
 }
 
+/// While it has the focus, the arrows, the space bar and Enter play the speaker's game.
+fn game_pad(ui: &mut Ui, cx: &mut Cx, st: &mut State, focus: bool) {
+    use egui::Key as K;
+    let p = pal();
+    let text = tr!("device_page.game.pad");
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    if focus || resp.clicked() {
+        resp.request_focus();
+    }
+    let on = resp.has_focus();
+    if on {
+        let all = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, all));
+    }
+    w::paint_well(ui.painter(), rect, 6.0, on, p.well, if on { p.accent } else { p.well_line });
+    let g = w::galley_elided(ui, if on { text } else { tr!("device_page.game.click") }, w::font(13.0), if on { p.text } else { p.text_dim }, rect.width() - 24.0);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, p.text);
+    for (i, key) in [K::ArrowLeft, K::ArrowRight, K::ArrowUp, K::ArrowDown, K::Space, K::Enter].into_iter().enumerate() {
+        let down = on && ui.input(|i| i.key_down(key));
+        if down != st.held[i] {
+            st.held[i] = down;
+            cx.send(Command::GameKey(GAME_KEYS[i], down));
+        }
+    }
+}
+
+fn builtin_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, games: bool) {
+    let items: &[_] = if games {
+        &[
+            ("device_page.builtin.tetris", "game", Builtin::Tetris),
+            ("device_page.builtin.game2", "game", Builtin::Game2),
+            ("device_page.builtin.game3", "game", Builtin::Game3),
+            ("device_page.builtin.exit_game", "close", Builtin::ExitGame),
+        ]
+    } else {
+        &[("modes.card.show", "send", Builtin::NoiseMeter)]
+    };
+    let keys = items.iter().map(|(t, icon, _)| Key::new(tr!(*t)).icon(icon).accent(!games)).collect();
+    let chosen = w::flow_keys(ui, None, keys, 8.0).map(|i| items[i].2);
+    if let Some(b) = chosen {
+        cx.send(Command::Builtin(b));
+    }
+    if games {
+        game_pad(ui, cx, st, chosen.is_some_and(|b| b != Builtin::ExitGame));
+    }
+    w::hint_small(ui, tr!("device_page.builtin.hint"), 11.0);
+}
+
 fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     if selected == NOTIFY {
         w::group(ui, tr!("modes.notify.group"), |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             notify_settings(ui, cx, st);
+        });
+        return;
+    }
+    if selected == GAMES || selected == METER {
+        let games = selected == GAMES;
+        w::group(ui, if games { tr!("modes.games.title") } else { tr!("device_page.builtin.noise_meter") }, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            builtin_settings(ui, cx, st, games);
         });
         return;
     }
@@ -1002,17 +1093,23 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     });
 }
 
-pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State, kind: Kind) {
     let full = ui.max_rect().shrink(20.0);
     let snap = cx.snap;
     let selected = st
         .selected
         .clone()
-        .or_else(|| snap.live_on_device.map(str::to_string))
-        .unwrap_or_else(|| "clock".to_string());
+        .or_else(|| snap.live_on_device.filter(|id| kind.has(id)).map(str::to_string))
+        .or_else(|| snap.modes.iter().find(|m| kind.has(m.id)).map(|m| m.id.to_string()))
+        .unwrap_or_else(|| NOTIFY.to_string());
     let header_h = area(ui, full, |ui| {
-        w::page_header(ui, tr!("modes.page.title"), tr!("modes.page.subtitle"), |ui| {
-            if snap.mode == DisplayMode::Live {
+        let (title, sub) = match kind {
+            Kind::Studio => (tr!("nav.studio"), tr!("modes.page.subtitle")),
+            Kind::Interactive => (tr!("nav.interactive"), tr!("modes.page.interactive_sub")),
+            Kind::Rules => (tr!("nav.rules"), tr!("modes.page.rules_sub")),
+        };
+        w::page_header(ui, title, sub, |ui| {
+            if snap.mode == DisplayMode::Live && snap.live_on_device.is_some_and(|id| kind.has(id)) {
                 let k = Key::new(tr!("modes.page.stop")).icon("stop").tip(tr!("modes.page.stop_tip"));
                 if k.show(ui).clicked() {
                     cx.send(Command::StopLive);
@@ -1026,12 +1123,17 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     let left = Rect::from_min_max(body.min, pos2(body.left() + left_w, body.bottom()));
     let rot_h = area(ui, left, |ui| {
         ui.spacing_mut().item_spacing.y = 12.0;
-        overlays_box(ui, cx, st, &selected);
-        rotation_box(ui, cx);
-        ui.min_rect().height()
+        match kind {
+            Kind::Studio => rotation_box(ui, cx),
+            Kind::Interactive => return 0.0,
+            Kind::Rules => overlays_box(ui, cx, st, &selected),
+        }
+        ui.min_rect().height() + 12.0
     });
-    let list = Rect::from_min_max(pos2(left.left(), left.top() + rot_h + 12.0), left.max);
-    mode_list(ui, cx, st, &selected, list);
+    if kind != Kind::Rules {
+        let list = Rect::from_min_max(pos2(left.left(), left.top() + rot_h), left.max);
+        mode_list(ui, cx, st, kind, &selected, list);
+    }
 
     let right = Rect::from_min_max(pos2(left.right() + 16.0, body.top()), body.max);
     // the scroll bar runs in the page margin, not over the cards

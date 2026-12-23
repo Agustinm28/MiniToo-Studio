@@ -30,12 +30,6 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     let full = ui.max_rect();
     area(ui, Rect::from_min_max(full.min + vec2(20.0, 20.0), full.max - vec2(20.0, 14.0)), |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
-        w::page_header(ui, tr!("community.title"), tr!("community.subtitle"), |ui| {
-            let fits = [(tr!("image.fit.crop"), None), (tr!("image.fit.fit"), None), (tr!("image.fit.stretch"), None)];
-            if let Some(i) = w::tabs(ui, &fits, view.fit as usize) {
-                cx.send(Command::CommunityFit(Fit::from_i64(i as i64)));
-            }
-        });
         w::row(ui, 34.0, 8.0, |ui| {
             let r = w::text_field(ui, &mut st.text, Field { hint: tr!("community.search"), width: 200.0, ..Default::default() });
             let find = w::submitted(ui, &r);
@@ -48,6 +42,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
                 if let Some(i) = w::tabs(ui, &sorts, view.query.popular as usize) {
                     cx.send(Command::CommunityFind(Query { popular: i == 1, ..view.query.clone() }));
                 }
+            }
+            let fits = [tr!("image.fit.crop"), tr!("image.fit.fit"), tr!("image.fit.stretch")];
+            if let Some(i) = w::combo(ui, "community-fit", &fits, view.fit as usize, 120.0) {
+                cx.send(Command::CommunityFit(Fit::from_i64(i as i64)));
             }
             if view.loading {
                 w::busy(ui);

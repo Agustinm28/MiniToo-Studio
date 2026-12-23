@@ -147,7 +147,7 @@ Settings are stored in `~/.config/minitoo-studio/minitoo-studio.conf`, the galle
 
 ### Claude Code
 
-Open the **Claude** page and press **Install hooks**. The app backs up `~/.claude/settings.json`,
+Open **Automatic → Claude** and press **Install hooks**. The app backs up `~/.claude/settings.json`,
 adds a small `curl` hook for each session event and leaves your other hooks alone. New Claude Code
 sessions start reporting their status; turn on **Show on the device** to give the speaker to
 Claude. Alerts can also break through pictures and streams.

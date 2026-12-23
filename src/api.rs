@@ -868,7 +868,6 @@ pub enum Command {
     Builtin(Builtin),
     /// key of a built-in game (see `GAME_KEYS`), pressed or released
     GameKey(u8, bool),
-    Scoreboard { red: u16, blue: u16 },
     /// text card from one of the 12 apps
     DeviceNotifyCard { app: String, text: String },
     /// firmware popup `0x50` (icon only)

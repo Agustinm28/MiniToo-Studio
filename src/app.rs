@@ -484,7 +484,7 @@ impl Controller {
         };
         let http = services.http.clone();
         let modes = ModeHost::new(services);
-        let mut rotation = Rotation::new(modes.ids().iter().map(|s| s.to_string()).collect());
+        let mut rotation = Rotation::new(modes.ids().iter().filter(|id| crate::live::STUDIO.contains(id)).map(|s| s.to_string()).collect());
         rotation.set_members(&settings.list("live/rotation"));
         rotation.set_interval(settings.int_in("live/rotationInterval", 30, 10, 600) as u32);
         let gallery = Gallery::open(Gallery::default_dir());
@@ -678,7 +678,7 @@ impl Controller {
             language_used: crate::i18n::current().code.clone(),
             show_serial: 0,
             quit: false,
-            page: settings.int_in("ui/page", 0, 0, crate::ui::PAGE_COUNT as i64 - 1) as usize,
+            page: crate::ui::FACES_PAGE,
             theme: if settings.string("ui/theme", "beige") == "dark" { Theme::Dark } else { Theme::Beige },
             crt: settings.bool("ui/crt", true),
             settings,
@@ -1798,7 +1798,7 @@ impl Controller {
     #[cfg(windows)]
     fn check_foreground(&mut self) {
         use crate::platform::foreground;
-        self.front.programs = if self.page == 2 { foreground::with_windows() } else { Vec::new() };
+        self.front.programs = if self.page == crate::ui::RULES_PAGE { foreground::with_windows() } else { Vec::new() };
         self.front.programs.retain(|p| p != "minitoo-studio");
         if self.app_rules.is_empty() {
             self.front.program.clear();
@@ -3013,7 +3013,6 @@ impl Controller {
     /// Opens the editor of faces.
     fn own_face_draft(&mut self, mut d: ownface::Draft) {
         self.page = crate::ui::FACES_PAGE;
-        self.settings.set_int("ui/page", self.page as i64);
         Arc::make_mut(&mut self.watchfaces).store.error = None;
         let frames = crate::live::clock::face_frames(&d.design, &d.frames, &Local::now().naive_local());
         d.places = crate::live::clock::face_places(&d.design);
@@ -3492,7 +3491,6 @@ impl Controller {
                 | Command::OwnFaceSave { send: true }
                 | Command::DesignSave { send: true, .. }
                 | Command::Builtin(_)
-                | Command::Scoreboard { .. }
         ) {
             self.skip_rule();
             self.game = matches!(c, Command::Builtin(Builtin::Tetris | Builtin::Game2 | Builtin::Game3));
@@ -3580,10 +3578,7 @@ impl Controller {
                     self.start_hotkeys();
                 }
             }
-            Command::SetPage(p) => {
-                self.page = p.min(crate::ui::PAGE_COUNT - 1);
-                self.settings.set_int("ui/page", self.page as i64);
-            }
+            Command::SetPage(p) => self.page = p.min(crate::ui::PAGE_COUNT - 1),
             Command::SetTheme(t) => {
                 self.theme = t;
                 self.settings.set_string("ui/theme", if t == Theme::Dark { "dark" } else { "beige" });
@@ -3669,10 +3664,6 @@ impl Controller {
                 }
             }
             Command::GameKey(key, down) => self.command_bytes(if down { 0x17 } else { 0x21 }, vec![key]),
-            Command::Scoreboard { red, blue } => {
-                let (r, b) = (red.min(999).to_le_bytes(), blue.min(999).to_le_bytes());
-                self.command_bytes(0x72, vec![0x01, 0x01, r[0], r[1], b[0], b[1]]);
-            }
             Command::DeviceNotifyCard { app, text } => {
                 self.add_log(tr!("log.notification", app = app, text = text));
                 let card = notify_card::render(&app, "", &text, notify_card::IconSource::default(), &crate::i18n::time_hm(&Local::now()));

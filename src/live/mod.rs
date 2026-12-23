@@ -33,6 +33,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The modes that only inform, on the Studio tab. They take turns in the rotation.
+pub const STUDIO: [&str; 6] = ["clock", "weather", "atmosphere", "sysmon", "github", "claudestats"];
+
 pub type ModeMsg = Box<dyn Any + Send>;
 
 /// Order of modes in the UI list and their ids (§16.9).

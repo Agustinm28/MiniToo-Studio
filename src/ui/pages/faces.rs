@@ -1,7 +1,7 @@
 //! Faces: the user's own and the clocks of Divoom's store, written to the speaker's memory.
 
 use super::area;
-use crate::api::Command;
+use crate::api::{Builtin, Command};
 use crate::community::Art;
 use crate::ui::Cx;
 use crate::ui::theme::{WHITE, hex, pal};
@@ -17,18 +17,151 @@ pub struct State {
     password: String,
     /// asked for the store once
     started: bool,
-    /// the user's own faces, not the store; without an account they come first
-    mine: Option<bool>,
+    /// the class shown on the store's tab
+    class: Option<i64>,
+    /// the class already asked for
+    asked: Option<i64>,
+    /// the screens the speaker brings, not the store
+    builtin: bool,
+    /// the favorite pictures, not the faces
+    pictures: bool,
     /// choosing the background of a new face
     picking: bool,
 }
 
 const FACTOR: f32 = 0.75;
 
-pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
-    let snap = cx.snap;
-    let view = &snap.watchfaces;
-    let p = pal();
+/// The space of a page under the tabs.
+fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let full = ui.max_rect();
+    area(ui, Rect::from_min_max(full.min + vec2(20.0, 20.0), full.max - vec2(20.0, 14.0)), |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
+        add(ui);
+    });
+}
+
+pub fn own(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    page(ui, |ui| {
+        if let Some(e) = &cx.snap.watchfaces.store.error {
+            w::text(ui, e, w::font(13.0), pal().danger);
+        }
+        if cx.snap.own_faces.draft.is_some() {
+            st.picking = false;
+            editor(ui, cx);
+        } else if st.picking {
+            picker(ui, cx, st);
+        } else {
+            my_faces(ui, cx, st);
+        }
+    });
+}
+
+/// The store has one list, for the class or for the favorites: asks once for the one of this tab.
+fn ask(cx: &Cx, st: &mut State, class: i64) {
+    let now = cx.snap.watchfaces.store.query.category as i64;
+    if now == class {
+        st.asked = None;
+    } else if st.asked != Some(class) {
+        st.asked = Some(class);
+        cx.send(Command::FacesClass(class));
+    }
+}
+
+pub fn store(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let view = &cx.snap.watchfaces;
+    page(ui, |ui| {
+        let ready = view.signed_in && view.speaker && !view.classes.is_empty();
+        let class = st.class.filter(|id| view.classes.iter().any(|c| c.id == *id)).or(view.classes.first().map(|c| c.id));
+        let mut keys = vec![Key::new(tr!("faces.builtin")).icon("device").flat().checked(st.builtin)];
+        if ready {
+            keys.extend(view.classes.iter().map(|c| Key::new(&c.name).flat().checked(!st.builtin && Some(c.id) == class)));
+        } else {
+            keys.push(Key::new(tr!("ownface.store")).flat().checked(!st.builtin));
+        }
+        if view.signed_in {
+            keys.push(Key::new(tr!("faces.sign_out")).icon("close").flat());
+        }
+        let count = keys.len();
+        if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
+            if view.signed_in && i == count - 1 {
+                return cx.send(Command::FacesSignOut);
+            }
+            st.builtin = i == 0;
+            if ready && i > 0 {
+                st.class = Some(view.classes[i - 1].id);
+                // again, if it was already the one: the way to read it anew
+                cx.send(Command::FacesClass(view.classes[i - 1].id));
+                st.asked = st.class;
+            }
+            return;
+        }
+        if st.builtin {
+            w::row(ui, 34.0, 8.0, |ui| {
+                for (name, icon, screen) in [("device_page.builtin.cosmonaut", "sparkle", Builtin::Cosmonaut), ("device_page.builtin.gallery", "image", Builtin::Gallery)] {
+                    if Key::new(tr!(name)).icon(icon).show(ui).clicked() {
+                        cx.send(Command::Builtin(screen));
+                    }
+                }
+            });
+            w::hint(ui, tr!("device_page.builtin.hint"));
+            return;
+        }
+        if !connected(ui, cx, st) {
+            return;
+        }
+        if let Some(id) = class {
+            ask(cx, st, id);
+        }
+        if let Some(note) = view.classes.iter().find(|c| Some(c.id) == class).and_then(|c| c.note.as_deref()) {
+            let ours = view.city.as_ref().map(|city| tr!("faces.weather_ours", city = city));
+            badge(ui, ours.as_deref().filter(|_| note == tr!("faces.weather_note")).unwrap_or(note));
+        }
+        if class == Some(view.store.query.category as i64) {
+            faces(ui, cx);
+        }
+    });
+}
+
+pub fn favorites(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let view = &cx.snap.watchfaces;
+    page(ui, |ui| {
+        let keys = [(tr!("nav.store"), "clock"), (tr!("nav.image"), "image")];
+        let keys = keys.iter().enumerate().map(|(i, (name, icon))| Key::new(name).icon(icon).flat().checked(st.pictures == (i == 1))).collect();
+        if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
+            st.pictures = i == 1;
+        }
+        if st.pictures {
+            let items: Vec<_> = cx.snap.image.gallery.iter().filter(|g| g.favorite).collect();
+            if items.is_empty() {
+                w::hint(ui, tr!("image.gallery.empty_favorites"));
+            }
+            grid(ui, "favorite-pictures", items.len(), |ui, n, r| {
+                let i = items[n];
+                let resp = screen_cell(ui, cx, &format!("f/{}", i.id), &i.name, i.thumb.as_ref(), false, r).0;
+                if resp.clicked() {
+                    cx.send(Command::GallerySend(i.id.clone()));
+                }
+                w::tip(resp, &format!("{}\n{}", i.name, tr!("image.send")));
+            });
+            return;
+        }
+        if !connected(ui, cx, st) {
+            return;
+        }
+        ask(cx, st, FAVORITES as i64);
+        if view.store.query.category != FAVORITES {
+            return;
+        }
+        if view.store.items.is_empty() && !view.store.loading {
+            w::hint(ui, tr!("faces.favorites_empty"));
+        }
+        faces(ui, cx);
+    });
+}
+
+/// The account and the speaker's number, that the store needs, and its errors. False when it can not be shown.
+fn connected(ui: &mut Ui, cx: &mut Cx, st: &mut State) -> bool {
+    let view = &cx.snap.watchfaces;
     if !view.signed_in || !view.speaker {
         st.started = false;
     } else if !st.started {
@@ -38,99 +171,48 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             cx.send(Command::FacesLoad);
         }
     }
-    let full = ui.max_rect();
-    area(ui, Rect::from_min_max(full.min + vec2(20.0, 20.0), full.max - vec2(20.0, 14.0)), |ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
-        w::page_header(ui, tr!("faces.title"), tr!("faces.subtitle"), |ui| {
-            if view.signed_in && Key::new(tr!("faces.sign_out")).flat().show(ui).clicked() {
-                cx.send(Command::FacesSignOut);
+    if !view.signed_in {
+        sign_in(ui, cx, st);
+    } else if !view.speaker {
+        w::hint(ui, tr!("faces.no_speaker"));
+        if Key::new(tr!("community.retry")).icon("refresh").show(ui).clicked() {
+            cx.send(Command::FacesLoad);
+        }
+        return false;
+    }
+    if let Some(e) = &view.store.error {
+        w::row(ui, 34.0, 8.0, |ui| {
+            w::text(ui, e, w::font(13.0), pal().danger);
+            if view.signed_in && (view.classes.is_empty() || view.store.items.is_empty()) && Key::new(tr!("community.retry")).icon("refresh").show(ui).clicked() {
+                cx.send(if view.classes.is_empty() { Command::FacesLoad } else { Command::FacesMore });
             }
         });
-        let own = &snap.own_faces;
-        if own.draft.is_some() {
-            st.mine = Some(true);
-            st.picking = false;
-        }
-        let mine = st.mine.unwrap_or(!view.signed_in);
-        let class = view.store.query.category;
-        let store = view.signed_in && view.speaker && !view.classes.is_empty();
-        let mut keys = vec![Key::new(tr!("ownface.title")).icon("pencil").flat().checked(mine)];
-        if store {
-            keys.push(Key::new(tr!("faces.favorites")).icon("star").flat().checked(!mine && class == FAVORITES));
-            keys.extend(view.classes.iter().map(|c| Key::new(&c.name).flat().checked(!mine && c.id == class as i64)));
-        } else {
-            keys.push(Key::new(tr!("ownface.store")).flat().checked(!mine));
-        }
-        if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
-            st.mine = Some(i == 0);
-            st.picking = false;
-            if own.draft.is_some() {
-                cx.send(Command::OwnFaceCancel);
-            }
-            if store && i > 0 {
-                cx.send(Command::FacesClass(i.checked_sub(2).map_or(FAVORITES as i64, |i| view.classes[i].id)));
+    }
+    if view.waiting || view.store.loading {
+        w::row(ui, 20.0, 8.0, w::busy);
+    }
+    view.signed_in && !view.classes.is_empty()
+}
+
+/// The faces of the store's list.
+fn faces(ui: &mut Ui, cx: &mut Cx) {
+    let view = &cx.snap.watchfaces;
+    let (_, size) = w::screen_size(FACTOR);
+    let list = ui.available_rect_before_wrap();
+    let cols = ((list.width() / (size.x + 16.0)).floor() as usize).max(1);
+    let cell = vec2((list.width() / cols as f32).floor(), size.y + 34.0);
+    egui::ScrollArea::vertical().id_salt(("faces", view.store.query.category)).auto_shrink([false, false]).show(ui, |ui| {
+        let rows = view.store.items.len().div_ceil(cols);
+        let (all, _) = ui.allocate_exact_size(vec2(list.width(), rows as f32 * cell.y), Sense::hover());
+        for (n, a) in view.store.items.iter().enumerate() {
+            let r = Rect::from_min_size(all.min + vec2((n % cols) as f32 * cell.x, (n / cols) as f32 * cell.y), cell);
+            if ui.is_rect_visible(r) {
+                face_cell(ui, cx, a, r);
             }
         }
-        if mine {
-            if let Some(e) = &view.store.error {
-                w::text(ui, e, w::font(13.0), p.danger);
-            }
-            if own.draft.is_some() {
-                editor(ui, cx);
-            } else if st.picking {
-                picker(ui, cx, st);
-            } else {
-                my_faces(ui, cx, st);
-            }
-            return;
+        if view.store.more && !view.store.loading && view.store.error.is_none() && all.bottom() < ui.clip_rect().bottom() + 2.0 * cell.y {
+            cx.send(Command::FacesMore);
         }
-        if !view.signed_in {
-            sign_in(ui, cx, st);
-        } else if !view.speaker {
-            w::hint(ui, tr!("faces.no_speaker"));
-            if Key::new(tr!("community.retry")).icon("refresh").show(ui).clicked() {
-                cx.send(Command::FacesLoad);
-            }
-            return;
-        }
-        if let Some(e) = &view.store.error {
-            w::row(ui, 34.0, 8.0, |ui| {
-                w::text(ui, e, w::font(13.0), p.danger);
-                if view.signed_in && (view.classes.is_empty() || view.store.items.is_empty()) && Key::new(tr!("community.retry")).icon("refresh").show(ui).clicked() {
-                    cx.send(if view.classes.is_empty() { Command::FacesLoad } else { Command::FacesMore });
-                }
-            });
-        }
-        if view.waiting || view.store.loading {
-            w::row(ui, 20.0, 8.0, w::busy);
-        }
-        if !view.signed_in || view.classes.is_empty() {
-            return;
-        }
-        if let Some(note) = view.classes.iter().find(|c| c.id == class as i64).and_then(|c| c.note.as_deref()) {
-            let ours = view.city.as_ref().map(|city| tr!("faces.weather_ours", city = city));
-            badge(ui, ours.as_deref().filter(|_| note == tr!("faces.weather_note")).unwrap_or(note));
-        }
-        if class == FAVORITES && view.store.items.is_empty() && !view.store.loading {
-            w::hint(ui, tr!("faces.favorites_empty"));
-        }
-        let (_, size) = w::screen_size(FACTOR);
-        let list = ui.available_rect_before_wrap();
-        let cols = ((list.width() / (size.x + 16.0)).floor() as usize).max(1);
-        let cell = vec2((list.width() / cols as f32).floor(), size.y + 34.0);
-        egui::ScrollArea::vertical().id_salt(("faces", view.store.query.category)).auto_shrink([false, false]).show(ui, |ui| {
-            let rows = view.store.items.len().div_ceil(cols);
-            let (all, _) = ui.allocate_exact_size(vec2(list.width(), rows as f32 * cell.y), Sense::hover());
-            for (n, a) in view.store.items.iter().enumerate() {
-                let r = Rect::from_min_size(all.min + vec2((n % cols) as f32 * cell.x, (n / cols) as f32 * cell.y), cell);
-                if ui.is_rect_visible(r) {
-                    face_cell(ui, cx, a, r);
-                }
-            }
-            if view.store.more && !view.store.loading && view.store.error.is_none() && all.bottom() < ui.clip_rect().bottom() + 2.0 * cell.y {
-                cx.send(Command::FacesMore);
-            }
-        });
     });
 }
 
@@ -212,7 +294,7 @@ fn picker(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         }
         if Key::new(tr!("ownface.other")).icon("image").show(ui).clicked() {
             st.picking = false;
-            cx.send(Command::SetPage(0));
+            cx.send(Command::SetPage(crate::ui::IMAGE_PAGE));
         }
         w::hint(ui, tr!("ownface.pick"));
     });

@@ -1,47 +1,61 @@
-//! Navigation column (§16.5): logo, page keys with LEDs, the theme key.
+//! Navigation column (§16.5): logo, the views with their pages, view keys with LEDs, the theme key.
 
 use super::pixel::{self, PixStyle};
 use super::theme::{WHITE, hex, pal};
 use super::widgets::{self as w, Key};
 use crate::api::{DisplayMode, Snapshot, Theme};
 use crate::claude::ClaudeState;
+use crate::live::STUDIO;
+use crate::ui;
 use egui::{Rect, Sense, Ui, pos2, vec2};
 
 pub struct NavOut {
-    pub page: Option<usize>,
+    pub view: Option<usize>,
     pub toggle_theme: bool,
 }
 
-/// The places of the pages in the column, by their numbers in `PAGES`.
-const ORDER: [usize; super::PAGE_COUNT] = [0, 6, 8, 7, 1, 2, 3, 4, 5];
+pub struct View {
+    title: &'static str,
+    sub: &'static str,
+    icon: &'static str,
+    /// the first one opens with the view
+    pub pages: &'static [usize],
+}
 
-/// Pages: (title key, subtitle key, icon). Texts go through `tr!` where they are shown.
-/// The number of the current one is kept in the settings: new pages go at the end.
-pub const PAGES: [(&str, &str, &str); super::PAGE_COUNT] = [
-    ("nav.image", "nav.image_sub", "image"),
-    ("nav.screen", "nav.screen_sub", "screen"),
-    ("nav.modes", "nav.modes_sub", "modes"),
-    ("nav.claude", "nav.claude_sub", "claude"),
-    ("nav.device", "nav.device_sub", "device"),
-    ("nav.settings", "nav.settings_sub", "settings"),
-    ("nav.community", "nav.community_sub", "search"),
-    ("nav.design", "nav.design_sub", "pencil"),
-    ("nav.faces", "nav.faces_sub", "clock"),
+/// Texts go through `tr!` where they are shown.
+pub const VIEWS: [View; 5] = [
+    View {
+        title: "nav.faces",
+        sub: "nav.faces_sub",
+        icon: "clock",
+        pages: &[ui::FACES_PAGE, ui::STUDIO_PAGE, ui::STORE_PAGE, ui::COMMUNITY_PAGE, ui::FAVORITES_PAGE, ui::IMAGE_PAGE, ui::DESIGN_PAGE],
+    },
+    View { title: "nav.modes", sub: "nav.modes_sub", icon: "modes", pages: &[ui::MODES_PAGE, ui::SCREEN_PAGE] },
+    View { title: "nav.device", sub: "nav.device_sub", icon: "device", pages: &[ui::DEVICE_PAGE] },
+    View { title: "nav.auto", sub: "nav.auto_sub", icon: "bell", pages: &[ui::RULES_PAGE, ui::CLAUDE_PAGE] },
+    View { title: "nav.settings", sub: "nav.settings_sub", icon: "settings", pages: &[ui::SETTINGS_PAGE] },
 ];
 
-fn page_mode(i: usize) -> Option<DisplayMode> {
-    match i {
-        0 => Some(DisplayMode::Image),
-        1 => Some(DisplayMode::Screen),
-        2 => Some(DisplayMode::Live),
-        3 => Some(DisplayMode::Claude),
-        _ => None,
-    }
+pub fn view_of(page: usize) -> usize {
+    VIEWS.iter().position(|v| v.pages.contains(&page)).unwrap_or(0)
+}
+
+/// The view of what is on the speaker.
+fn active_view(snap: &Snapshot) -> Option<usize> {
+    let page = match snap.mode {
+        DisplayMode::Image => ui::IMAGE_PAGE,
+        DisplayMode::Screen => ui::SCREEN_PAGE,
+        DisplayMode::Live if snap.live_on_device.is_some_and(|id| STUDIO.contains(&id)) => ui::STUDIO_PAGE,
+        DisplayMode::Live => ui::MODES_PAGE,
+        DisplayMode::Claude => ui::CLAUDE_PAGE,
+        _ => return None,
+    };
+    Some(view_of(page))
 }
 
 pub fn show(ui: &mut Ui, snap: &Snapshot, current: usize, narrow: bool, theme: Theme) -> NavOut {
     let p = pal();
-    let mut out = NavOut { page: None, toggle_theme: false };
+    let mut out = NavOut { view: None, toggle_theme: false };
     let full = ui.max_rect();
     let area = Rect::from_min_max(full.min + vec2(14.0, 14.0), full.max - vec2(15.0, 14.0));
 
@@ -64,14 +78,14 @@ pub fn show(ui: &mut Ui, snap: &Snapshot, current: usize, narrow: bool, theme: T
 
     let claude_alert = snap.claude.state == ClaudeState::Alerting;
     let mut y = logo_top + if narrow { 36.0 } else { logo_h } + 14.0 + 8.0;
-    for i in ORDER {
-        let (name, sub, icon) = &PAGES[i];
-        let (name, sub) = (tr!(*name), tr!(*sub));
+    let on_device = active_view(snap);
+    for (i, v) in VIEWS.iter().enumerate() {
+        let (name, sub, icon) = (tr!(v.title), tr!(v.sub), v.icon);
         let rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), 54.0));
         y += 54.0 + 8.0;
         let id = ui.id().with(("nav", i));
         let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let is_cur = i == current;
+        let is_cur = i == view_of(current);
         let down = resp.is_pointer_button_down_on();
         let face = if is_cur {
             p.accent
@@ -90,8 +104,8 @@ pub fn show(ui: &mut Ui, snap: &Snapshot, current: usize, narrow: bool, theme: T
         let cy = content.center().y;
         let fg = if is_cur { WHITE } else { p.key_text };
         let sec = if is_cur { hex(0xffd2bd) } else { p.accent };
-        let active = page_mode(i).is_some_and(|m| m == snap.mode);
-        let led_alert = i == 3 && claude_alert;
+        let active = on_device == Some(i);
+        let led_alert = claude_alert && i == view_of(ui::CLAUDE_PAGE);
         let led_color = if led_alert { p.danger } else { p.ok };
         if narrow {
             let total = 24.0 + if active { 3.0 + 10.0 } else { 0.0 };
@@ -126,7 +140,7 @@ pub fn show(ui: &mut Ui, snap: &Snapshot, current: usize, narrow: bool, theme: T
         }
         let resp = if narrow { w::tip(resp, &format!("{name} — {sub}")) } else { resp };
         if resp.clicked() {
-            out.page = Some(i);
+            out.view = Some(i);
         }
     }
 
@@ -139,4 +153,16 @@ pub fn show(ui: &mut Ui, snap: &Snapshot, current: usize, narrow: bool, theme: T
         out.toggle_theme = true;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_page_has_one_view() {
+        let mut all: Vec<usize> = VIEWS.iter().flat_map(|v| v.pages.iter().copied()).collect();
+        all.sort();
+        assert_eq!(all, (0..ui::PAGE_COUNT).collect::<Vec<_>>());
+    }
 }

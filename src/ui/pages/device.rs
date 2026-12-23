@@ -1,8 +1,8 @@
-//! «Колонка» (§16.11): battery, screen and sound cards, the lock screen, built-in screens,
+//! «Колонка» (§16.11): battery, screen and sound cards, the lock screen,
 //! the notification card, what the device reports and (with `--debug`) raw commands.
 
 use super::scroll_page;
-use crate::api::{Alarm, GAME_KEYS, VOLUME_MAX, Builtin, Command, Conn};
+use crate::api::{Alarm, VOLUME_MAX, Command, Conn};
 use crate::ui::Cx;
 use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::PixStyle;
@@ -17,10 +17,6 @@ pub struct State {
     away: Debounce,
     night: Debounce,
     noise: [Debounce; 8],
-    /// game keys held down on the keyboard, by position in `GAME_KEYS`
-    held: [bool; 6],
-    blue: i64,
-    red: i64,
     app: usize,
     text: String,
     hex: String,
@@ -35,9 +31,6 @@ impl Default for State {
             away: Debounce::default(),
             night: Debounce::default(),
             noise: Default::default(),
-            held: [false; 6],
-            blue: 0,
-            red: 0,
             app: 0,
             text: tr!("device_page.notice.default_text").into(),
             hex: String::new(),
@@ -396,72 +389,6 @@ fn night_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     }
 }
 
-/// While it has the focus, the arrows, the space bar and Enter play the speaker's game.
-fn game_pad(ui: &mut Ui, cx: &mut Cx, st: &mut State, focus: bool) {
-    use egui::Key as K;
-    let p = pal();
-    let text = tr!("device_page.game.pad");
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    if focus || resp.clicked() {
-        resp.request_focus();
-    }
-    let on = resp.has_focus();
-    if on {
-        let all = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
-        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, all));
-    }
-    w::paint_well(ui.painter(), rect, 6.0, on, p.well, if on { p.accent } else { p.well_line });
-    let g = w::galley_elided(ui, if on { text } else { tr!("device_page.game.click") }, w::font(13.0), if on { p.text } else { p.text_dim }, rect.width() - 24.0);
-    ui.painter().galley(rect.center() - g.size() / 2.0, g, p.text);
-    for (i, key) in [K::ArrowLeft, K::ArrowRight, K::ArrowUp, K::ArrowDown, K::Space, K::Enter].into_iter().enumerate() {
-        let down = on && ui.input(|i| i.key_down(key));
-        if down != st.held[i] {
-            st.held[i] = down;
-            cx.send(Command::GameKey(GAME_KEYS[i], down));
-        }
-    }
-}
-
-fn builtin_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
-    let p = pal();
-    w::group(ui, tr!("device_page.builtin.title"), |ui| {
-        ui.spacing_mut().item_spacing.y = 12.0;
-        let mut game = false;
-        {
-            let items = [
-                (tr!("device_page.builtin.cosmonaut"), "sparkle", Builtin::Cosmonaut),
-                (tr!("device_page.builtin.gallery"), "image", Builtin::Gallery),
-                (tr!("device_page.builtin.noise_meter"), "wave", Builtin::NoiseMeter),
-                (tr!("device_page.builtin.tetris"), "game", Builtin::Tetris),
-                (tr!("device_page.builtin.game2"), "game", Builtin::Game2),
-                (tr!("device_page.builtin.game3"), "game", Builtin::Game3),
-                (tr!("device_page.builtin.exit_game"), "close", Builtin::ExitGame),
-            ];
-            let keys = items.iter().map(|(t, icon, _)| Key::new(t).icon(icon)).collect();
-            if let Some(i) = w::flow_keys(ui, None, keys, 8.0) {
-                cx.send(Command::Builtin(items[i].2));
-                game = matches!(items[i].2, Builtin::Tetris | Builtin::Game2 | Builtin::Game3);
-            }
-        }
-        game_pad(ui, cx, st, game);
-        w::row(ui, 33.0, 8.0, |ui| {
-            w::text(ui, tr!("device_page.builtin.scoreboard"), w::font(13.0), p.text);
-            w::text(ui, tr!("device_page.builtin.blue"), w::font(13.0), p.info);
-            if let Some(v) = Spin::new("score-blue", st.blue, 0, 999).show(ui) {
-                st.blue = v;
-            }
-            w::text(ui, tr!("device_page.builtin.red"), w::font(13.0), p.danger);
-            if let Some(v) = Spin::new("score-red", st.red, 0, 999).show(ui) {
-                st.red = v;
-            }
-            if Key::new(tr!("device_page.builtin.show")).show(ui).clicked() {
-                cx.send(Command::Scoreboard { red: st.red as u16, blue: st.blue as u16 });
-            }
-        });
-        w::hint_small(ui, tr!("device_page.builtin.hint"), 11.0);
-    });
-}
-
 fn notice_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     w::group(ui, tr!("device_page.notice.title"), |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -556,7 +483,6 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         alarm_group(ui, cx);
         noise_group(ui, cx, st);
         night_group(ui, cx, st);
-        builtin_group(ui, cx, st);
         notice_group(ui, cx, st);
         info_group(ui, cx);
         if cx.debug {

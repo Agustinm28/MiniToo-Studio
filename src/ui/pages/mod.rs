@@ -10,7 +10,8 @@ pub(crate) mod modes;
 mod screen;
 mod settings;
 
-use super::Cx;
+use super::{Cx, nav, widgets as w};
+use crate::ui;
 use egui::{Align, Layout, Rect, Ui, UiBuilder};
 use std::path::PathBuf;
 
@@ -19,6 +20,8 @@ pub struct Pages {
     image: image::State,
     screen: screen::State,
     modes: modes::State,
+    studio: modes::State,
+    rules: modes::State,
     claude: claude::State,
     device: device::State,
     settings: settings::State,
@@ -27,19 +30,69 @@ pub struct Pages {
     faces: faces::State,
 }
 
+/// The pages of a view with a tab, with their titles. The others are inside the first one.
+const TABS: [(usize, &str); 9] = [
+    (ui::FACES_PAGE, "ownface.title"),
+    (ui::STUDIO_PAGE, "nav.studio"),
+    (ui::STORE_PAGE, "nav.store"),
+    (ui::COMMUNITY_PAGE, "nav.community"),
+    (ui::FAVORITES_PAGE, "faces.favorites"),
+    (ui::MODES_PAGE, "nav.interactive"),
+    (ui::SCREEN_PAGE, "nav.screen"),
+    (ui::RULES_PAGE, "nav.rules"),
+    (ui::CLAUDE_PAGE, "nav.claude"),
+];
+
+/// What the user makes, under «My faces».
+const OWN: [(usize, &str, &str); 3] = [(ui::FACES_PAGE, "nav.clocks", "clock"), (ui::IMAGE_PAGE, "nav.image", "image"), (ui::DESIGN_PAGE, "nav.design", "pencil")];
+
 impl Pages {
-    pub fn show(&mut self, ui: &mut Ui, cx: &mut Cx, page: usize) {
+    /// Returns the page to go to.
+    pub fn show(&mut self, ui: &mut Ui, cx: &mut Cx, page: usize) -> Option<usize> {
+        let view = nav::VIEWS[nav::view_of(page)].pages;
+        let tabs: Vec<_> = TABS.iter().filter(|(p, _)| view.contains(p)).collect();
+        let mut rect = ui.max_rect();
+        let mut go = None;
+        if !tabs.is_empty() {
+            let top = Rect::from_min_max(rect.min + egui::vec2(20.0, 20.0), rect.max - egui::vec2(20.0, 0.0));
+            let bottom = area(ui, top, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let own = OWN.iter().position(|o| o.0 == page);
+                let current = tabs.iter().position(|t| t.0 == page).unwrap_or(0);
+                let names: Vec<_> = tabs.iter().map(|t| (tr!(t.1), None)).collect();
+                if let Some(i) = w::tabs(ui, &names, current) {
+                    go = Some(tabs[i].0);
+                }
+                if let Some(own) = own {
+                    let keys = OWN.iter().enumerate().map(|(i, (_, name, icon))| w::Key::new(tr!(*name)).icon(icon).flat().checked(i == own)).collect();
+                    if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
+                        go = Some(OWN[i].0);
+                    }
+                }
+                ui.min_rect().bottom()
+            });
+            // the pages leave their own margin
+            rect.min.y = bottom - 6.0;
+        }
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+        let ui = &mut child;
+        ui.shrink_clip_rect(rect);
         match page {
-            0 => image::show(ui, cx, &mut self.image),
-            1 => screen::show(ui, cx, &mut self.screen),
-            2 => modes::show(ui, cx, &mut self.modes),
-            3 => claude::show(ui, cx, &mut self.claude),
-            6 => community::show(ui, cx, &mut self.community),
-            7 => design::show(ui, cx, &mut self.design),
-            8 => faces::show(ui, cx, &mut self.faces),
-            4 => device::show(ui, cx, &mut self.device),
+            ui::IMAGE_PAGE => image::show(ui, cx, &mut self.image),
+            ui::SCREEN_PAGE => screen::show(ui, cx, &mut self.screen),
+            ui::MODES_PAGE => modes::show(ui, cx, &mut self.modes, modes::Kind::Interactive),
+            ui::STUDIO_PAGE => modes::show(ui, cx, &mut self.studio, modes::Kind::Studio),
+            ui::RULES_PAGE => modes::show(ui, cx, &mut self.rules, modes::Kind::Rules),
+            ui::CLAUDE_PAGE => claude::show(ui, cx, &mut self.claude),
+            ui::COMMUNITY_PAGE => community::show(ui, cx, &mut self.community),
+            ui::DESIGN_PAGE => design::show(ui, cx, &mut self.design),
+            ui::FACES_PAGE => faces::own(ui, cx, &mut self.faces),
+            ui::STORE_PAGE => faces::store(ui, cx, &mut self.faces),
+            ui::FAVORITES_PAGE => faces::favorites(ui, cx, &mut self.faces),
+            ui::DEVICE_PAGE => device::show(ui, cx, &mut self.device),
             _ => settings::show(ui, cx, &mut self.settings),
         }
+        go
     }
 }
 

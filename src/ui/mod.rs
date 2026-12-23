@@ -33,8 +33,21 @@ pub enum UiExit {
     Quit,
 }
 
-pub const PAGE_COUNT: usize = 9;
+pub const PAGE_COUNT: usize = 13;
+pub const IMAGE_PAGE: usize = 0;
+pub const SCREEN_PAGE: usize = 1;
+pub const MODES_PAGE: usize = 2;
+pub const CLAUDE_PAGE: usize = 3;
+pub const DEVICE_PAGE: usize = 4;
+pub const SETTINGS_PAGE: usize = 5;
+pub const COMMUNITY_PAGE: usize = 6;
+pub const DESIGN_PAGE: usize = 7;
+/// the user's own faces, where the app starts
 pub const FACES_PAGE: usize = 8;
+pub const STUDIO_PAGE: usize = 9;
+pub const STORE_PAGE: usize = 10;
+pub const FAVORITES_PAGE: usize = 11;
+pub const RULES_PAGE: usize = 12;
 /// Sizes include the drawn title bar, so the columns below it keep 860 / 700 px.
 pub const WINDOW_SIZE: Vec2 = vec2(1340.0, 860.0 + titlebar::HEIGHT);
 pub const MIN_SIZE: Vec2 = vec2(1080.0, 700.0 + titlebar::HEIGHT);
@@ -163,6 +176,8 @@ struct StudioApp {
     debug: bool,
     page: usize,
     seen_page: usize,
+    /// the page each view was left on
+    left_on: [usize; nav::VIEWS.len()],
     /// the window was visible in the last pass
     watching: bool,
     theme: Theme,
@@ -190,6 +205,7 @@ impl StudioApp {
             debug: debug || snap.debug,
             page: snap.page.min(PAGE_COUNT - 1),
             seen_page: snap.page,
+            left_on: nav::VIEWS.map(|v| v.pages[0]),
             watching: false,
             acted,
             painted: Instant::now(),
@@ -237,8 +253,8 @@ impl StudioApp {
     }
 
     fn update_previews(&mut self, visible: bool) {
-        let modes = visible && self.page == 2;
-        let claude = visible && self.page == 3;
+        let modes = visible && matches!(self.page, MODES_PAGE | STUDIO_PAGE);
+        let claude = visible && self.page == CLAUDE_PAGE;
         if visible != self.watching {
             self.watching = visible;
             self.core.send(Command::WatchVolume(visible));
@@ -391,9 +407,7 @@ impl eframe::App for StudioApp {
         let paths: Vec<PathBuf> = dropped.into_iter().map(|f| f.path().to_path_buf()).collect();
         if !paths.is_empty() {
             self.core.send(Command::AddPaths(paths));
-            if self.page != 0 {
-                self.set_page(0);
-            }
+            self.set_page(IMAGE_PAGE);
         }
 
         let width = ctx.content_rect().width();
@@ -416,8 +430,10 @@ impl eframe::App for StudioApp {
                 let r = ui.max_rect();
                 ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.right() - 1.0, r.top()), r.max), 0, p.shell_lo);
                 let out = nav::show(ui, &snap, self.page, narrow, self.theme);
-                if let Some(page) = out.page {
-                    self.set_page(page);
+                let view = nav::view_of(self.page);
+                self.left_on[view] = self.page;
+                if let Some(v) = out.view {
+                    self.set_page(if v == view { nav::VIEWS[v].pages[0] } else { self.left_on[v] });
                 }
                 if out.toggle_theme {
                     self.set_theme(if self.theme == Theme::Dark { Theme::Beige } else { Theme::Dark });
@@ -436,12 +452,15 @@ impl eframe::App for StudioApp {
                 device_panel::show(ui, &mut cx, &mut self.panel);
             });
 
-        let mut theme_request = None;
+        let (mut theme_request, mut page) = (None, None);
         egui::CentralPanel::no_frame().frame(egui::Frame::NONE.fill(p.bg)).show(ui, |ui| {
             let mut cx = Cx { snap: &snap, core: &self.core, tex: &mut self.tex, debug: self.debug, drag_hover: hovering, theme_request: None };
-            self.pages.show(ui, &mut cx, self.page);
+            page = self.pages.show(ui, &mut cx, self.page);
             theme_request = cx.theme_request;
         });
+        if let Some(page) = page {
+            self.set_page(page);
+        }
         if let Some(t) = theme_request {
             self.set_theme(t);
         }
