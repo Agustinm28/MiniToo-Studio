@@ -3,7 +3,7 @@
 //! zstd encoding of media runs here, not on the UI or controller thread.
 
 use crate::frame::Frame;
-use crate::protocol::{self, ColorDepth, FrameParser, Incoming};
+use crate::protocol::{self, ColorDepth, FrameParser, ClockFiles, Incoming};
 use crate::transport::{self, Transport};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -35,6 +35,8 @@ pub enum WorkerEvent {
     Log(String),
     /// `ok = false`: replaced before it started or dropped with the link
     MediaSent { id: u64, bytes: usize, frames: usize, ms: u64, ok: bool },
+    /// The speaker has the clock with this name in its memory, or did not take it.
+    ClockSaved { name: String, ok: bool },
     Frame(Incoming),
 }
 
@@ -57,6 +59,7 @@ struct Shared {
     reconnect_now: bool,
     quit: bool,
     pending_media: Option<MediaJob>,
+    pending_clock: Option<ClockFiles>,
     commands: VecDeque<(u8, Vec<u8>)>,
     next_id: u64,
 }
@@ -82,6 +85,7 @@ impl DeviceWorker {
             reconnect_now: false,
             quit: false,
             pending_media: None,
+            pending_clock: None,
             commands: VecDeque::new(),
             next_id: 1,
         };
@@ -148,6 +152,13 @@ impl DeviceWorker {
             (self.sink)(WorkerEvent::MediaSent { id: old, bytes: 0, frames: 0, ms: 0, ok: false });
         }
         id
+    }
+
+    /// Writes a clock to the speaker's memory, once: a failure is only reported.
+    pub fn save_clock(&self, clock: ClockFiles) {
+        let (m, cv) = &*self.shared;
+        m.lock().pending_clock = Some(clock);
+        cv.notify_all();
     }
 
     pub fn submit_command(&self, cmd: u8, args: Vec<u8>) {
@@ -337,13 +348,77 @@ impl Loop {
         Ok((media.payload.len(), media.frames))
     }
 
+    /// Waits for `mark` in the raw stream. `Err` = link lost.
+    fn wait_for(&mut self, mark: &[u8], ms: u64) -> Result<bool, ()> {
+        let t = Instant::now();
+        loop {
+            if let Some(at) = self.raw.windows(mark.len()).position(|w| w == mark) {
+                self.raw.drain(..at + mark.len());
+                return Ok(true);
+            }
+            if t.elapsed() >= Duration::from_millis(ms) || self.shared.0.lock().quit {
+                return Ok(false);
+            }
+            if self.receive(50) < 0 {
+                return Err(());
+            }
+        }
+    }
+
+    /// `Ok(false)`: the speaker did not take it. Every file goes out once: asked again and again,
+    /// the speaker hangs.
+    fn send_clock(&mut self, clock: &ClockFiles) -> Result<bool, ()> {
+        self.raw.clear();
+        if !self.send_command(0x01, clock.config.to_string().as_bytes()) {
+            return Err(());
+        }
+        let mut left: Vec<&(String, Vec<u8>)> = clock.files.iter().collect();
+        while !left.is_empty() {
+            // "give me the file <length> <name>"; silence: it already has the rest
+            if !self.wait_for(&[0x04, 0xbd, 0x55, 0x28], 4000)? {
+                return Ok(true);
+            }
+            let t = Instant::now();
+            while self.raw.first().is_none_or(|n| self.raw.len() <= *n as usize) {
+                if t.elapsed() > Duration::from_secs(1) {
+                    return Ok(false);
+                }
+                if self.receive(50) < 0 {
+                    return Err(());
+                }
+            }
+            let asked = &self.raw[1..=self.raw[0] as usize];
+            let Some(i) = left.iter().position(|(name, _)| name.as_bytes() == asked) else { return Ok(false) };
+            let (name, data) = left.remove(i);
+            if !self.send_command(0xbe, &protocol::file_start(data.len(), name)) {
+                return Err(());
+            }
+            if !self.wait_for(&[0x04, 0xbe, 0x55, 0x00], 3000)? {
+                return Ok(false);
+            }
+            for p in &protocol::media_packets(data)[1..] {
+                if !self.send_command(0xbe, p) {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !self.wait_for(&[0x04, 0xbd, 0x55, 0x13, 0x01, 0x05], 5000)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn run(mut self) {
         let clock = Instant::now();
         let mut last_activity = Instant::now();
         let mut next_attempt = Duration::ZERO;
         let mut backoff = 0u64;
+        // the speaker drops the link when its audio source changes, and is back in a moment
+        let mut lost_at: Option<Instant> = None;
         loop {
             let mut media: Option<MediaJob> = None;
+            let mut clock_job: Option<ClockFiles> = None;
             let mut commands: VecDeque<(u8, Vec<u8>)> = VecDeque::new();
             let (want, config) = {
                 let (m, cv) = &*self.shared;
@@ -380,10 +455,11 @@ impl Loop {
                     }
                 }
                 let connected = self.link.is_some();
-                let have_work = s.pending_media.is_some() || !s.commands.is_empty();
+                let have_work = s.pending_media.is_some() || s.pending_clock.is_some() || !s.commands.is_empty();
                 if connected && have_work {
                     std::mem::swap(&mut commands, &mut s.commands);
                     media = s.pending_media.take();
+                    clock_job = s.pending_clock.take();
                 } else {
                     let keepalive = s.config.keepalive;
                     let wait = if s.want && !connected {
@@ -419,7 +495,8 @@ impl Loop {
                 self.set_state(LinkState::Connecting);
                 match (self.opener)(&config.address, config.channel) {
                     Err(error) => {
-                        backoff = if backoff == 0 { 2 } else { (backoff * 2).min(30) };
+                        let just_lost = lost_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                        backoff = if just_lost { 1 } else if backoff == 0 { 2 } else { (backoff * 2).min(30) };
                         next_attempt = clock.elapsed() + Duration::from_secs(backoff);
                         self.log(tr!("worker.no_link", error = error, secs = backoff));
                         self.set_state(LinkState::Disconnected);
@@ -471,6 +548,12 @@ impl Loop {
                     }
                 }
             }
+            if let Some(c) = clock_job.filter(|_| !lost) {
+                sent = true;
+                let saved = self.send_clock(&c);
+                lost = saved.is_err();
+                (self.sink)(WorkerEvent::ClockSaved { name: c.name, ok: saved == Ok(true) });
+            }
             if !lost && !sent && config.keepalive > 0 && last_activity.elapsed() >= Duration::from_secs(config.keepalive) {
                 // cheap GETs the MiniToo answers: volume and the 0x06 level byte
                 if !self.send_command(0x09, &[]) || !self.send_command(0x06, &[]) {
@@ -485,6 +568,7 @@ impl Loop {
                 self.close();
                 self.set_state(LinkState::Disconnected);
                 self.log(tr!("worker.link_lost"));
+                lost_at = Some(Instant::now());
                 next_attempt = Duration::ZERO;
                 if let Some(job) = media {
                     let dropped = {
@@ -520,6 +604,17 @@ mod tests {
         log: Arc<Mutex<Vec<Vec<u8>>>>,
         out: VecDeque<u8>,
         asked_resend: bool,
+        /// files of a clock still to ask for, and the bytes missing of the one asked
+        files: VecDeque<String>,
+        missing: usize,
+    }
+
+    impl FakeDevice {
+        fn ask_file(&mut self) {
+            if let Some(name) = self.files.pop_front() {
+                self.out.extend(protocol::make_message(0x04, &[&[0xbd, 0x55, 0x28, name.len() as u8], name.as_bytes()].concat()));
+            }
+        }
     }
 
     impl Transport for FakeDevice {
@@ -533,6 +628,26 @@ mod tests {
                     } else if !self.asked_resend && f.data.len() > 6 && f.data[5] == 1 {
                         self.asked_resend = true;
                         self.out.extend(protocol::make_message(0x04, &[0x8b, 0x55, 0x01, 0x00, 0x00]));
+                    }
+                }
+                if f.cmd == 0x01 && f.data.starts_with(b"{") {
+                    let v: serde_json::Value = serde_json::from_slice(&f.data).unwrap();
+                    if let Some(name) = v["DeviceImageUrl"].as_str() {
+                        // pictures first, the background last, like the real one
+                        let items = v["ItemList"].as_array().unwrap();
+                        self.files = items.iter().map(|i| i.as_str().unwrap().rsplit(',').next().unwrap().to_string()).collect();
+                        self.files.push_back(name.to_string());
+                        self.ask_file();
+                    }
+                }
+                if f.cmd == 0xbe && f.data[0] == 0 {
+                    self.missing = u32::from_le_bytes(f.data[1..5].try_into().unwrap()) as usize;
+                    self.out.extend(protocol::make_message(0x04, &[0xbe, 0x55, 0x00, 0x01]));
+                } else if f.cmd == 0xbe {
+                    self.missing -= f.data.len() - 7;
+                    if self.missing == 0 {
+                        self.out.extend(protocol::make_message(0x04, &[0xbd, 0x55, 0x13, 0x01, 0x05, 0x00]));
+                        self.ask_file();
                     }
                 }
                 self.log.lock().push(f.raw);
@@ -553,6 +668,33 @@ mod tests {
     }
 
     #[test]
+    fn clock_is_saved_once() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (ev, l2) = (events.clone(), log.clone());
+        let opener: Opener = Arc::new(move |_: &str, _: u8| {
+            Ok(Box::new(FakeDevice { log: l2.clone(), out: VecDeque::new(), asked_resend: false, files: VecDeque::new(), missing: 0 }) as Box<dyn Transport>)
+        });
+        let cfg = WorkerConfig { address: "00:00:00:00:00:01".into(), channel: 1, chunk_delay_ms: 0, keepalive: 0 };
+        let w = DeviceWorker::with_opener(cfg, Arc::new(move |e| ev.lock().push(e)), opener);
+        let digits = protocol::ClockPicture { field: 60, x: 0, y: 0, w: 8, h: 8, values: vec![Frame::black(); 10] };
+        let clock = protocol::SpeakerClock { background: vec![Frame::black()], pictures: vec![digits] }.encode(0);
+        let (name, files) = (clock.name.clone(), clock.files.len());
+        w.set_want_connected(true);
+        w.save_clock(clock);
+        w.start();
+        let t = Instant::now();
+        let saved = || events.lock().iter().any(|e| matches!(e, WorkerEvent::ClockSaved { name: n, ok: true } if *n == name));
+        while !saved() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        w.shutdown();
+        assert!(saved());
+        let sent = |cmd: u8, first: u8| log.lock().iter().filter(|p| p[0] == cmd && p[1] == first).count();
+        assert_eq!((sent(0x01, b'{'), sent(0xbe, 0)), (1, files));
+    }
+
+    #[test]
     fn media_flow_control_with_resend_and_last_wins() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -560,7 +702,7 @@ mod tests {
         let sink: WorkerSink = Arc::new(move |e| ev.lock().push(e));
         let l2 = log.clone();
         let opener: Opener = Arc::new(move |_: &str, _: u8| {
-            Ok(Box::new(FakeDevice { log: l2.clone(), out: VecDeque::new(), asked_resend: false }) as Box<dyn Transport>)
+            Ok(Box::new(FakeDevice { log: l2.clone(), out: VecDeque::new(), asked_resend: false, files: VecDeque::new(), missing: 0 }) as Box<dyn Transport>)
         });
         let cfg = WorkerConfig { address: "00:00:00:00:00:01".into(), channel: 1, chunk_delay_ms: 0, keepalive: 0 };
         let w = DeviceWorker::with_opener(cfg, sink, opener);

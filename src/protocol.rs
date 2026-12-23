@@ -227,6 +227,142 @@ pub fn media_packets(payload: &[u8]) -> Vec<Vec<u8>> {
     packets
 }
 
+/// Where our clock lives in the speaker's memory. One place, written over, so nothing piles up.
+pub const OWN_CLOCK_ID: u32 = 9001;
+
+/// A clock the speaker draws by itself: a background and pictures it picks by its own time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeakerClock {
+    /// one second each
+    pub background: Vec<Frame>,
+    pub pictures: Vec<ClockPicture>,
+}
+
+/// One changing place of a [`SpeakerClock`], at most 64×64: what the whole screen looks like for
+/// every value of `field`; only the rectangle is sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockPicture {
+    pub field: u8,
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub values: Vec<Frame>,
+}
+
+/// Fields of a [`SpeakerClock`]; numbers from Divoom's own `divoom_disp_clock.h`.
+pub mod clock_field {
+    /// ten pictures each, 0 to 9
+    pub const HOUR_TENS: u8 = 59;
+    pub const HOUR_UNITS: u8 = 60;
+    pub const MINUTE_TENS: u8 = 61;
+    pub const MINUTE_UNITS: u8 = 62;
+    pub const DAY_TENS: u8 = 71;
+    pub const DAY_UNITS: u8 = 72;
+    /// AM, PM
+    pub const AM_PM: u8 = 73;
+    /// January first
+    pub const MONTH: u8 = 79;
+    /// Sunday first
+    pub const WEEKDAY: u8 = 171;
+}
+
+/// FNV-1a: the same in every build, unlike the std hasher.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
+impl ClockPicture {
+    /// The picture file of Divoom's own clocks:
+    /// `22 | count | 40 BE16 | rows/16 | cols/16 | size BE32 | end of each picture BE32 | pictures`,
+    /// a picture being `AA | size LE16 | 40 LE16 | 0C | colours LE16 | RGB565 BE + 00 each | 64×64 indexes`.
+    fn encode(&self) -> Vec<u8> {
+        const SIDE: usize = 64;
+        let mut ends = Vec::new();
+        let mut body = Vec::new();
+        for f in &self.values {
+            let mut palette: Vec<u16> = Vec::new();
+            let mut indexes = Vec::with_capacity(SIDE * SIDE);
+            for (y, x) in (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (y, x))) {
+                let [r, g, b] = if x < self.w && y < self.h { f.pixel(self.x + x, self.y + y) } else { [0; 3] };
+                let c = (r as u16 >> 3) << 11 | (g as u16 >> 2) << 5 | b as u16 >> 3;
+                let i = palette.iter().position(|p| *p == c).unwrap_or_else(|| {
+                    if palette.len() < 256 {
+                        palette.push(c);
+                        return palette.len() - 1;
+                    }
+                    let far = |p: u16| (p >> 11).abs_diff(c >> 11) * 2 + (p >> 5 & 63).abs_diff(c >> 5 & 63) + (p & 31).abs_diff(c & 31) * 2;
+                    (0..256).min_by_key(|i| far(palette[*i])).unwrap_or(0)
+                });
+                indexes.push(i as u8);
+            }
+            // with fewer colours the speaker expects several pixels in a byte
+            palette.resize(palette.len().max(200), 0);
+            body.push(0xaa);
+            body.extend_from_slice(&((8 + palette.len() * 3 + indexes.len()) as u16).to_le_bytes());
+            body.extend_from_slice(&[0x28, 0x00, 0x0c]);
+            body.extend_from_slice(&(palette.len() as u16).to_le_bytes());
+            body.extend(palette.iter().flat_map(|c| [(c >> 8) as u8, *c as u8, 0]));
+            body.extend_from_slice(&indexes);
+            ends.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        let mut out = vec![0x22, self.values.len() as u8, 0x00, 0x28, (SIDE / 16) as u8, (SIDE / 16) as u8];
+        out.extend_from_slice(&((ends.len() + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&ends);
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
+/// A [`SpeakerClock`] ready to send.
+pub struct ClockFiles {
+    /// changes when the clock looks different
+    pub name: String,
+    /// makes the speaker save the clock and ask for the files it misses
+    pub config: serde_json::Value,
+    /// name and contents
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+impl SpeakerClock {
+    pub fn encode(&self, unix_time: i64) -> ClockFiles {
+        // the same colours as in the pictures, or their rectangles would show
+        let mut files = vec![encode_media(&self.background, 1000, 15, ColorDepth::Rgb565).payload];
+        files.extend(self.pictures.iter().map(|p| p.encode()));
+        let files: Vec<(String, Vec<u8>)> = files.into_iter().enumerate().map(|(i, f)| (format!("minitoo-{:016x}-{i}", fnv(&f)), f)).collect();
+        let items: Vec<String> = self
+            .pictures
+            .iter()
+            .zip(&files[1..])
+            .map(|(p, (name, data))| {
+                let id = fnv(data) & 0x3fffff | 1;
+                format!("{},{},{},{},{},4,1,2,FFFFFF,FF0000,{id},{name}", p.x, p.y, p.w, p.h, p.field)
+            })
+            .collect();
+        let name = format!("{:016x}", fnv(format!("{}{items:?}", files[0].0).as_bytes()));
+        let config = serde_json::json!({
+            "Command": "Device/GetClockInfo", "IsAppCommand": 1, "ClockId": OWN_CLOCK_ID, "EffectClockId": 801,
+            "DeviceEffect": 0, "DeviceType": 5, "ClockType": 2, "UpdateTime": unix_time, "NameCn": "MiniToo Studio",
+            "NameEn": "MiniToo Studio", "DeviceImageUrl": files[0].0, "AppList": [], "ItemList": items,
+        });
+        ClockFiles { name, config, files }
+    }
+
+    pub fn select() -> serde_json::Value {
+        serde_json::json!({"Command": "Channel/SetClockSelectId", "ClockId": OWN_CLOCK_ID})
+    }
+}
+
+/// Start of a file for the speaker's memory (cmd `0xBE`): `00 | total LE32 | name length | name`.
+/// The chunks are those of [`media_packets`].
+pub fn file_start(total: usize, name: &str) -> Vec<u8> {
+    let mut p = vec![0x00];
+    p.extend_from_slice(&(total as u32).to_le_bytes());
+    p.push(name.len() as u8);
+    p.extend_from_slice(name.as_bytes());
+    p
+}
+
 /// Set-time command args: `yy%100, yy/100, MM, dd, HH, mm, ss, 00`.
 pub fn time_args(t: &chrono::NaiveDateTime) -> Vec<u8> {
     use chrono::{Datelike, Timelike};
@@ -285,6 +421,17 @@ pub const NOTIFY_APPS: [(&str, u8); 12] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_picture_has_a_byte_per_pixel() {
+        let p = ClockPicture { field: clock_field::HOUR_TENS, x: 0, y: 0, w: 8, h: 8, values: vec![Frame::solid(255, 0, 0); 10] };
+        let d = p.encode();
+        let one = 8 + 200 * 3 + 64 * 64;
+        assert_eq!(d.len(), 10 + 10 * (4 + one));
+        assert_eq!(d[10..14], (one as u32).to_be_bytes());
+        assert_eq!(d[50..61], [0xaa, one as u8, (one >> 8) as u8, 0x28, 0, 0x0c, 200, 0, 0xf8, 0, 0]);
+        assert_eq!((d[50 + 608], d[50 + 608 + 8]), (0, 1), "red, then black outside");
+    }
 
     #[test]
     fn brightness_message_vector() {

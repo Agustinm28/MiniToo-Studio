@@ -2,7 +2,7 @@
 //! the notification card, what the device reports and (with `--debug`) raw commands.
 
 use super::scroll_page;
-use crate::api::{VOLUME_MAX, Builtin, Command, Conn};
+use crate::api::{Alarm, GAME_KEYS, VOLUME_MAX, Builtin, Command, Conn};
 use crate::ui::Cx;
 use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::PixStyle;
@@ -16,6 +16,9 @@ pub struct State {
     windows: Debounce,
     away: Debounce,
     night: Debounce,
+    noise: [Debounce; 8],
+    /// game keys held down on the keyboard, by position in `GAME_KEYS`
+    held: [bool; 6],
     blue: i64,
     red: i64,
     app: usize,
@@ -31,6 +34,8 @@ impl Default for State {
             windows: Debounce::default(),
             away: Debounce::default(),
             night: Debounce::default(),
+            noise: Default::default(),
+            held: [false; 6],
             blue: 0,
             red: 0,
             app: 0,
@@ -235,6 +240,122 @@ fn lock_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     });
 }
 
+fn alarm_group(ui: &mut Ui, cx: &mut Cx) {
+    let p = pal();
+    let alarms = cx.snap.alarms.clone();
+    let connected = cx.snap.device.conn == Conn::Connected;
+    let names: Vec<&str> = tr!("date.weekdays.short").split(',').map(str::trim).collect();
+    w::group(ui, tr!("device_page.alarm.title"), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for old in &alarms {
+            let mut a = *old;
+            let id = |s: &str| format!("alarm-{s}{}", a.slot);
+            let (ih, im, iv, is) = (id("h"), id("m"), id("v"), id("s"));
+            w::row(ui, 33.0, 6.0, |ui| {
+                if w::checkbox(ui, a.on, "", true).clicked() {
+                    a.on = !a.on;
+                }
+                let two = |v: i64| format!("{v:02}");
+                let (mut h, mut m) = (a.time / 60, a.time % 60);
+                if let Some(v) = Spin::new(&ih, h as i64, 0, 23).width(96.0).fmt(&two).show(ui) {
+                    h = v as u16;
+                }
+                w::text(ui, ":", w::font(13.0), p.text);
+                if let Some(v) = Spin::new(&im, m as i64, 0, 59).width(96.0).fmt(&two).show(ui) {
+                    m = v as u16;
+                }
+                a.time = h * 60 + m;
+                for (day, name) in a.days.iter_mut().zip(&names) {
+                    if Key::new(name).checked(*day).pad(8.0).show(ui).clicked() {
+                        *day = !*day;
+                    }
+                }
+            });
+            w::row(ui, 33.0, 10.0, |ui| {
+                w::text(ui, tr!("device_page.alarm.volume"), w::font(13.0), p.text);
+                if let Some(v) = Spin::new(&iv, a.volume as i64, 10, 100).step(10).width(112.0).fmt(&|v| format!("{v}%")).show(ui) {
+                    a.volume = v as u8;
+                }
+                w::text(ui, tr!("device_page.alarm.sound"), w::font(13.0), p.text);
+                if let Some(v) = Spin::new(&is, a.sound as i64 + 1, 1, 6).width(96.0).show(ui) {
+                    a.sound = v as u8 - 1;
+                }
+                if Key::new(tr!("device_page.alarm.listen")).icon("play").enabled(connected).show(ui).clicked() {
+                    cx.send(Command::ListenAlarm { sound: a.sound, volume: a.volume });
+                }
+                if Key::icon_only("close").flat().tip(tr!("device_page.alarm.remove")).show(ui).clicked() {
+                    cx.send(Command::RemoveAlarm(a.slot));
+                }
+            });
+            if a != *old {
+                cx.send(Command::SetAlarm(a));
+            }
+        }
+        let free = (0..Alarm::SLOTS).find(|s| !alarms.iter().any(|a| a.slot == *s));
+        if let Some(slot) = free
+            && Key::new(tr!("device_page.alarm.add")).icon("plus").show(ui).clicked()
+        {
+            cx.send(Command::SetAlarm(Alarm { slot, time: 8 * 60, volume: 50, ..Default::default() }));
+        }
+        w::hint_small(ui, tr!("device_page.alarm.hint"), 12.0);
+    });
+}
+
+fn noise_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let p = pal();
+    let mut n = cx.snap.noise;
+    let connected = cx.snap.device.conn == Conn::Connected;
+    w::group(ui, tr!("device_page.noise.title"), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        if w::switch(ui, n.on, tr!("device_page.noise.enable"), connected).clicked() {
+            n.on = !n.on;
+        }
+        let names = [
+            tr!("device_page.noise.fan"),
+            tr!("device_page.noise.nature"),
+            tr!("device_page.noise.fire"),
+            tr!("device_page.noise.beach"),
+            tr!("device_page.noise.rain"),
+            tr!("device_page.noise.river"),
+            tr!("device_page.noise.birds"),
+            tr!("device_page.noise.zen"),
+        ];
+        let lw = names.iter().map(|n| w::text_width(ui, n, w::font(13.0))).fold(0.0, f32::max) + 12.0;
+        for row in 0..4 {
+            w::row(ui, 30.0, 10.0, |ui| {
+                let sw = ((ui.available_width() - 30.0) / 2.0 - lw - 60.0).max(60.0);
+                for i in [row, row + 4] {
+                    let (r, _) = ui.allocate_exact_size(vec2(lw, 30.0), Sense::hover());
+                    ui.painter().text(pos2(r.left(), r.center().y), egui::Align2::LEFT_CENTER, names[i], w::font(13.0), p.text);
+                    let shown = st.noise[i].value(n.volume[i] as f32);
+                    let (_, v) = w::slider(ui, shown, 0.0, 100.0, 5.0, sw, connected, "");
+                    if (v - shown).abs() > 0.01 {
+                        st.noise[i].moved(v);
+                    }
+                    let (r, _) = ui.allocate_exact_size(vec2(40.0, 30.0), Sense::hover());
+                    ui.painter().text(pos2(r.left(), r.center().y), egui::Align2::LEFT_CENTER, format!("{}%", v.round() as i32), w::font(12.0), p.text_dim);
+                }
+            });
+        }
+        for (d, v) in st.noise.iter_mut().zip(&mut n.volume) {
+            if let Some(new) = d.poll(ui, 250) {
+                *v = new.round() as u8;
+            }
+        }
+        w::row(ui, 33.0, 10.0, |ui| {
+            w::text(ui, tr!("device_page.noise.stop"), w::font(13.0), p.text);
+            let fmt = |v: i64| if v == 0 { tr!("device_page.noise.never").to_string() } else { format!("{v} min") };
+            if let Some(v) = Spin::new("noise-min", n.minutes as i64, 0, 720).step(15).width(140.0).fmt(&fmt).enabled(connected).show(ui) {
+                n.minutes = v as u16;
+            }
+        });
+        w::hint_small(ui, tr!("device_page.noise.hint"), 12.0);
+    });
+    if n != cx.snap.noise {
+        cx.send(Command::SetNoise(n));
+    }
+}
+
 fn night_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     let p = pal();
     let mut n = cx.snap.night;
@@ -275,10 +396,37 @@ fn night_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     }
 }
 
+/// While it has the focus, the arrows, the space bar and Enter play the speaker's game.
+fn game_pad(ui: &mut Ui, cx: &mut Cx, st: &mut State, focus: bool) {
+    use egui::Key as K;
+    let p = pal();
+    let text = tr!("device_page.game.pad");
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    if focus || resp.clicked() {
+        resp.request_focus();
+    }
+    let on = resp.has_focus();
+    if on {
+        let all = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, all));
+    }
+    w::paint_well(ui.painter(), rect, 6.0, on, p.well, if on { p.accent } else { p.well_line });
+    let g = w::galley_elided(ui, if on { text } else { tr!("device_page.game.click") }, w::font(13.0), if on { p.text } else { p.text_dim }, rect.width() - 24.0);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, p.text);
+    for (i, key) in [K::ArrowLeft, K::ArrowRight, K::ArrowUp, K::ArrowDown, K::Space, K::Enter].into_iter().enumerate() {
+        let down = on && ui.input(|i| i.key_down(key));
+        if down != st.held[i] {
+            st.held[i] = down;
+            cx.send(Command::GameKey(GAME_KEYS[i], down));
+        }
+    }
+}
+
 fn builtin_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     let p = pal();
     w::group(ui, tr!("device_page.builtin.title"), |ui| {
         ui.spacing_mut().item_spacing.y = 12.0;
+        let mut game = false;
         {
             let items = [
                 (tr!("device_page.builtin.cosmonaut"), "sparkle", Builtin::Cosmonaut),
@@ -292,8 +440,10 @@ fn builtin_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             let keys = items.iter().map(|(t, icon, _)| Key::new(t).icon(icon)).collect();
             if let Some(i) = w::flow_keys(ui, None, keys, 8.0) {
                 cx.send(Command::Builtin(items[i].2));
+                game = matches!(items[i].2, Builtin::Tetris | Builtin::Game2 | Builtin::Game3);
             }
         }
+        game_pad(ui, cx, st, game);
         w::row(ui, 33.0, 8.0, |ui| {
             w::text(ui, tr!("device_page.builtin.scoreboard"), w::font(13.0), p.text);
             w::text(ui, tr!("device_page.builtin.blue"), w::font(13.0), p.info);
@@ -403,6 +553,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         w::page_header(ui, tr!("device_page.title"), sub, |_| {});
         cards(ui, cx, st);
         lock_group(ui, cx, st);
+        alarm_group(ui, cx);
+        noise_group(ui, cx, st);
         night_group(ui, cx, st);
         builtin_group(ui, cx, st);
         notice_group(ui, cx, st);

@@ -18,6 +18,7 @@ pub mod pomodoro;
 #[cfg(windows)]
 pub mod smtc;
 pub mod sysmon;
+pub mod tools;
 #[cfg(windows)]
 mod win_gpu;
 pub mod visualizer;
@@ -33,7 +34,8 @@ use std::time::Duration;
 pub type ModeMsg = Box<dyn Any + Send>;
 
 /// Order of modes in the UI list and their ids (§16.9).
-pub const MODE_IDS: [&str; 7] = ["clock", "sysmon", "nowplaying", "pomodoro", "claudestats", "github", "visualizer"];
+pub const MODE_IDS: [&str; 10] =
+    ["clock", "sysmon", "nowplaying", "pomodoro", "stopwatch", "countdown", "scoreboard", "claudestats", "github", "visualizer"];
 
 /// What a mode delivers back to the controller loop.
 pub enum ModeEventKind {
@@ -66,6 +68,8 @@ pub struct ModeOutput {
     pub device_changed: bool,
     /// a card shown over everything for `ms` (Pomodoro phase end)
     pub overlay: Option<(Frame, u64)>,
+    /// sound the alarm (the countdown is over)
+    pub alarm: bool,
     pub logs: Vec<String>,
 }
 
@@ -104,6 +108,10 @@ impl ModeCx<'_> {
     /// A card shown over every mode for `ms` milliseconds.
     pub fn overlay(&mut self, frame: Frame, ms: u64) {
         self.out.overlay = Some((frame, ms));
+    }
+
+    pub fn alarm(&mut self) {
+        self.out.alarm = true;
     }
 
     pub fn log(&mut self, s: impl Into<String>) {
@@ -187,6 +195,11 @@ pub trait LiveMode: Send {
         false
     }
 
+    /// Must go on while neither shown nor previewed: the end of a countdown is not to be missed.
+    fn busy(&self) -> bool {
+        false
+    }
+
     /// First acquire: start timers and sources. The host calls `render` right after.
     fn start(&mut self, _cx: &mut ModeCx) {}
     /// Last release.
@@ -201,6 +214,11 @@ pub trait LiveMode: Send {
     /// What to send to the device: frames played `step` ms apart, looped. `None` = the
     /// current frame alone.
     fn device_frames(&mut self, _cx: &mut ModeCx) -> Option<(Vec<Frame>, u32)> {
+        None
+    }
+
+    /// The same screen for the speaker to run by itself while the app is closed.
+    fn speaker_clock(&self) -> Option<crate::protocol::SpeakerClock> {
         None
     }
 
@@ -261,6 +279,23 @@ pub struct PomodoroView {
     pub long_min: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TimerView {
+    /// false: the stopwatch
+    pub countdown: bool,
+    pub running: bool,
+    /// of the countdown, seconds
+    pub length: u32,
+    /// total time at every lap, seconds
+    pub laps: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ScoreView {
+    pub blue: i32,
+    pub red: i32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RunState {
     #[default]
@@ -315,6 +350,8 @@ pub enum ModeView {
     Clock(ClockView),
     NowPlaying(NowPlayingView),
     Pomodoro(PomodoroView),
+    Timer(TimerView),
+    Score(ScoreView),
     Github(GithubView),
     Visualizer(VisualizerView),
     ClaudeStats(ClaudeStatsView),
@@ -337,6 +374,14 @@ pub enum ModeCommand {
     PomodoroWork(u32),
     PomodoroBreak(u32),
     PomodoroLong(u32),
+    /// stopwatch and countdown
+    TimerStartPause,
+    TimerReset,
+    StopwatchLap,
+    /// seconds
+    CountdownLength(u32),
+    ScoreAdd { blue: i32, red: i32 },
+    ScoreReset,
     GithubAdd(String),
     GithubRemove(String),
     GithubToken(String),
@@ -366,6 +411,7 @@ pub struct HostEffects {
     pub device_changed: bool,
     pub frame_changed: bool,
     pub overlay: Option<(Frame, u64)>,
+    pub alarm: bool,
     pub logs: Vec<String>,
 }
 
@@ -381,6 +427,9 @@ impl ModeHost {
             Box::new(sysmon::SystemMonitor::new()),
             Box::new(nowplaying::NowPlaying::new()),
             Box::new(pomodoro::Pomodoro::new()),
+            Box::new(tools::Timer::stopwatch()),
+            Box::new(tools::Timer::countdown()),
+            Box::<tools::Scoreboard>::default(),
             Box::new(claudestats::ClaudeStats::new()),
             Box::new(github::Github::new()),
             Box::new(visualizer::Visualizer::new()),
@@ -428,7 +477,7 @@ impl ModeHost {
             };
             f(slot.mode.as_mut(), &mut cx)
         };
-        let mut fx = HostEffects { overlay: out.overlay, logs: out.logs, ..Default::default() };
+        let mut fx = HostEffects { overlay: out.overlay, alarm: out.alarm, logs: out.logs, ..Default::default() };
         if let Some(s) = out.status {
             slot.status = s;
         }

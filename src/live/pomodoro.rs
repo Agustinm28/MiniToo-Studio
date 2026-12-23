@@ -407,7 +407,7 @@ mod tests {
         // skipping the phase shows the card
         let fx = host.command("pomodoro", ModeCommand::PomodoroSkip, &mut settings, &[]);
         assert_eq!(fx.overlay.as_ref().map(|o| o.1), Some(8000));
-        assert!(matches!(host.slots[3].mode.view(), ModeView::Pomodoro(PomodoroView { phase: PomodoroPhase::Break, .. })));
+        assert!(matches!(host.get("pomodoro").unwrap().mode.view(), ModeView::Pomodoro(PomodoroView { phase: PomodoroPhase::Break, .. })));
         // clock «Пиксели»: the rest of the minute, at most 60 frames
         settings.set_int("clock/style", 2);
         host.acquire("clock", &mut settings, &[]);

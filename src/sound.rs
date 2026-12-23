@@ -206,6 +206,13 @@ pub fn padded(state: ClaudeState, variant: &str) -> Vec<f32> {
     v
 }
 
+/// The countdown is over: the alarm three times.
+pub fn timer_alarm() -> Vec<f32> {
+    let once = padded(ClaudeState::Alerting, "alarm");
+    let lead = (LEAD_SECS * RATE as f32) as usize;
+    [&once[..], &once[lead..], &once[lead..]].concat()
+}
+
 pub type DoneFn = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// Plays one sound at a time; a new sound cuts the previous one.

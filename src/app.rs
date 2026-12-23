@@ -9,6 +9,7 @@ use crate::faces;
 use crate::frame::{Content, Frame};
 use crate::gallery::{Gallery, ItemSettings};
 use crate::api::{AppRule, HOTKEYS, RuleSettings, Until, VOLUME_MAX};
+use crate::api::Alarm;
 use crate::http::{self, Response};
 use crate::live::{ModeEvent, ModeHost, Services, HostEffects};
 use crate::media::{self, Animation};
@@ -47,10 +48,23 @@ pub enum TimerKind {
     #[cfg(windows)]
     SoundLinks,
     Night,
+    /// the speaker put a screen of its own over ours
+    Redraw,
+    SourceAsk,
+    /// whether the USB audio came after it was asked for
+    #[cfg(windows)]
+    UsbCheck,
+    ListenEnd,
     Volume,
     #[cfg(windows)]
     Foreground,
 }
+
+/// Work mode (`0x13`) of the speaker while it plays white noise.
+const WORK_NOISE: i64 = 14;
+/// Work mode with the sound of the USB cable; the USB sound card exists only in it.
+#[cfg(windows)]
+const WORK_USB: u8 = 7;
 
 /// The program in front, see `check_foreground`.
 #[derive(Default)]
@@ -127,6 +141,7 @@ pub enum Msg {
     GalleryThumb(String, Option<Frame>),
     RuleImage(String, Result<(Vec<Frame>, u32), String>),
     FolderThumb(PathBuf, Option<Frame>),
+    /// the number of the listing it belongs to
     ImageLoaded { req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, then: AfterLoad },
     Rendered { req: u64, key: RenderKey, frames: Vec<Frame>, speed: u32, send: bool },
     PortalRestart(Result<(), String>),
@@ -277,6 +292,7 @@ pub struct Controller {
     image_req: u64,
     render_req: u64,
     image_error: Option<String>,
+    /// downloads of the current listing
     gallery: Gallery,
     gallery_view: Arc<Vec<GalleryItemView>>,
     folder_view: Arc<Vec<FolderItemView>>,
@@ -295,6 +311,19 @@ pub struct Controller {
     away_enabled: bool,
     away_brightness: u8,
     night: crate::api::Night,
+    noise: crate::api::Noise,
+    alarms: Vec<crate::api::Alarm>,
+    /// what the speaker played before the noise (its work mode); it does not go back by itself
+    noise_from: u8,
+    noise_since: Instant,
+    /// audio source (work mode) the speaker was asked for; it drops the link while it changes
+    /// and shows a screen of its own
+    source_want: Option<u8>,
+    /// look at the work mode after this connection, see `UsbCheck`
+    #[cfg(windows)]
+    usb_check: bool,
+    #[cfg(windows)]
+    usb_asked: Option<Instant>,
     /// it is night and the user did not touch the screen since it fell
     night_on: bool,
     night_skip: bool,
@@ -308,6 +337,12 @@ pub struct Controller {
     asleep: bool,
     /// Windows waits for this to be dropped before it ends the session
     session_end: Option<std::sync::mpsc::Sender<()>>,
+    /// modes kept running because they are busy, see `LiveMode::busy`
+    held: Vec<&'static str>,
+    /// a built-in game is on: live modes and cards do not draw over it
+    game: bool,
+    /// name of the clock we last tried to put in the speaker's memory
+    own_clock_tried: String,
     /// programs whose rules hold the screen, see `AppRule::update_held`
     rules_held: Vec<String>,
     /// the mode a rule shows over the chosen one, like the lock-screen clock
@@ -544,6 +579,19 @@ impl Controller {
             notify_guard: None,
             away_enabled: settings.bool("away/enabled", true),
             away_brightness: settings.int_in("away/brightness", 15, 0, 100) as u8,
+            alarms: settings.list("alarms").iter().filter_map(|a| Alarm::parse(a)).collect(),
+            noise_from: settings.int_in("noise/from", 0, 0, 255) as u8,
+            noise_since: Instant::now(),
+            source_want: None,
+            #[cfg(windows)]
+            usb_check: false,
+            #[cfg(windows)]
+            usb_asked: None,
+            noise: crate::api::Noise {
+                on: false, // the speaker tells
+                minutes: settings.int_in("noise/minutes", 0, 0, 720) as u16,
+                volume: std::array::from_fn(|i| settings.int_in(&format!("noise/volume{i}"), 0, 0, 100) as u8),
+            },
             night: crate::api::Night {
                 enabled: settings.bool("night/enabled", false),
                 from: settings.int_in("night/from", 23 * 60, 0, 1439) as u16,
@@ -558,6 +606,9 @@ impl Controller {
             locked: false,
             asleep: false,
             session_end: None,
+            held: Vec::new(),
+            game: false,
+            own_clock_tried: String::new(),
             app_rules: settings.list("live/appRules").iter().filter_map(|r| AppRule::parse(r)).collect(),
             // a rule that never gives the screen back also outlives the app
             rules_held: settings.opt_string("live/ruleHeld").into_iter().collect(),
@@ -576,7 +627,7 @@ impl Controller {
             language_used: crate::i18n::current().code.clone(),
             show_serial: 0,
             quit: false,
-            page: settings.int_in("ui/page", 0, 0, 5) as usize,
+            page: settings.int_in("ui/page", 0, 0, crate::ui::PAGE_COUNT as i64 - 1) as usize,
             theme: if settings.string("ui/theme", "beige") == "dark" { Theme::Dark } else { Theme::Beige },
             crt: settings.bool("ui/crt", true),
             settings,
@@ -962,6 +1013,28 @@ impl Controller {
                 }
                 self.start_timer(TimerKind::Volume, 1000);
             }
+            TimerKind::Redraw => self.restore_content(),
+            TimerKind::SourceAsk => {
+                #[cfg(windows)]
+                {
+                    self.usb_asked = Some(Instant::now()); // the link drops: do not ask twice
+                }
+                if let Some(m) = self.source_want {
+                    self.command_bytes(0x05, vec![m]);
+                }
+            }
+            #[cfg(windows)]
+            TimerKind::UsbCheck => {
+                if !self.sound_links.usb {
+                    // no cable: back to Bluetooth, and do not ask again until USB is seen
+                    self.settings.set_bool("device/usbSeen", false);
+                    self.source_want = None;
+                    if self.device_info.get("workMode").and_then(Value::as_i64) == Some(WORK_USB as i64) {
+                        self.switch_source(0, 0);
+                    }
+                }
+            }
+            TimerKind::ListenEnd => self.send_json(json!({"Command": "Alarm/Listen", "SoundType": 0, "StartFlag": 0, "Volume": 0})),
             TimerKind::Night => {
                 self.check_night();
                 self.start_timer(TimerKind::Night, 10_000);
@@ -1017,8 +1090,23 @@ impl Controller {
         if let Some((frame, ms)) = fx.overlay {
             self.show_overlay(frame, ms);
         }
+        if fx.alarm {
+            self.play_samples(sound::timer_alarm());
+        }
         if fx.device_changed && self.device_live() == Some(id) {
             self.submit_live();
+        }
+        let busy = self.modes.get(id).is_some_and(|s| s.mode.busy());
+        if busy != self.held.contains(&id) {
+            let sessions = self.claude.sessions();
+            if busy {
+                self.held.push(id);
+                let fx = self.modes.acquire(id, &mut self.settings, &sessions);
+                self.handle_fx(id, fx);
+            } else {
+                self.held.retain(|h| *h != id);
+                self.modes.release(id, &mut self.settings, &sessions);
+            }
         }
     }
 
@@ -1056,12 +1144,20 @@ impl Controller {
                     LinkState::Connected => Conn::Connected,
                 };
                 if s == LinkState::Connected {
+                    self.game = false;
                     self.sound_route.settle = SoundRoute::SETTLE;
                     // once the speaker tells its volume, that of the rules is set (or given back) again
                     self.device_info.remove("volume");
                     self.rule_want.volume = Some(u8::MAX);
                     self.arrive();
+                    // the speaker starts on Bluetooth even with the cable in
+                    #[cfg(windows)]
+                    {
+                        let lately = self.usb_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+                        self.usb_check = !lately && self.sound_route.usb != Some(false) && self.settings.bool("device/usbSeen", false);
+                    }
                     self.query_device_info();
+                    self.sync_alarms();
                     // the speaker keeps whatever brightness it had (say, the lock-screen 15% of an
                     // app that quit while locked): set ours
                     self.apply_brightness();
@@ -1069,6 +1165,13 @@ impl Controller {
             }
             WorkerEvent::Log(l) => self.add_log(l),
             WorkerEvent::MediaSent { id, bytes, frames, ms, ok } => self.on_media_sent(id, bytes, frames, ms, ok),
+            WorkerEvent::ClockSaved { name, ok } => {
+                if ok {
+                    self.settings.set_string("clock/onSpeaker", &format!("{name} {}", self.mac));
+                }
+                // saving may have changed the screen
+                self.submit_live();
+            }
             WorkerEvent::Frame(f) => self.on_frame(f),
         }
     }
@@ -1081,15 +1184,63 @@ impl Controller {
         self.command_bytes(0x01, serde_json::to_vec(&v).unwrap_or_default());
     }
 
+    fn switch_source(&mut self, mode: u8, delay_ms: u64) {
+        self.source_want = Some(mode);
+        self.start_timer(TimerKind::SourceAsk, delay_ms);
+    }
+
+    /// After the noise the speaker stays on Bluetooth with its music screen, whatever it played before.
+    fn noise_ended(&mut self) {
+        self.noise.on = false;
+        self.start_timer(TimerKind::Redraw, 300);
+        if self.noise_from != 0 {
+            self.switch_source(self.noise_from, 1200); // at once it would be ignored
+        }
+    }
+
+    fn alarms_changed(&mut self) {
+        let list: Vec<String> = self.alarms.iter().map(Alarm::serialize).collect();
+        self.settings.set_list("alarms", &list);
+    }
+
+    /// Gives the speaker the alarms of the app, which may have changed without a connection.
+    fn sync_alarms(&mut self) {
+        let now = Local::now();
+        for a in &mut self.alarms {
+            if !a.once() {
+                a.at = a.next(&now);
+            } else if a.at <= now.timestamp() {
+                a.on = false; // rang while the app was closed
+            }
+        }
+        self.alarms_changed();
+        for slot in 0..Alarm::SLOTS {
+            match self.alarms.iter().find(|a| a.slot == slot) {
+                Some(a) => self.send_json(a.request()),
+                None => self.send_json(json!({"Command": "Alarm/Del", "AlarmId": Alarm::id(slot)})),
+            }
+        }
+    }
+
     fn query_device_info(&self) {
         for op in [0x09u8, 0x0b, 0x13, 0x76, 0x06, 0x15] {
             self.command_bytes(op, vec![]);
         }
         self.command_bytes(0xbd, vec![0x2b]);
+        self.send_json(json!({"Command": "WhiteNoise/Get"}));
         self.command_bytes(0xbd, vec![0x18]);
     }
 
-    /// The brightness for now: the user's, less while locked or at night.
+    /// The brightness for now: the user's, less while locked or at night; 0 in a night with the
+    /// screen off.
+    fn brightness_now(&self) -> u8 {
+        let lock_rule = self.lock_rule().brightness.is_some();
+        let v = if self.away && !lock_rule { self.away_brightness } else { self.rule_set.brightness.unwrap_or(self.brightness) };
+        // a rule may keep the screen on in a night that would turn it off
+        let dim = self.night_on && (self.night.brightness > 0 || self.rule_set.screen != Some(true));
+        if dim { v.min(self.night.brightness) } else { v }
+    }
+
     fn apply_brightness(&mut self) {
         if self.conn != Conn::Connected {
             return; // done on connection
@@ -1105,11 +1256,7 @@ impl Controller {
             self.settings.set_bool("night/screenOff", off);
         }
         if !off {
-            let lock_rule = self.lock_rule().brightness.is_some();
-            let v = if self.away && !lock_rule { self.away_brightness } else { self.rule_set.brightness.unwrap_or(self.brightness) };
-            // a rule may keep the screen on in a night that would turn it off
-            let dim = self.night_on && self.night.brightness > 0;
-            self.send_brightness(if dim { v.min(self.night.brightness) } else { v });
+            self.send_brightness(self.brightness_now());
         }
     }
 
@@ -1261,7 +1408,22 @@ impl Controller {
                 self.set_info("volume", told);
             }
             0x0b => self.set_info("playing", json!(byte(0) == 1)),
-            0x13 => self.set_info("workMode", json!(byte(0))),
+            0x13 => {
+                self.set_info("workMode", json!(byte(0)));
+                // it says 0 both on the way into the noise and at its end
+                if byte(0) == 0 && self.noise.on && self.noise_since.elapsed() > Duration::from_secs(5) {
+                    self.noise_ended(); // by its timer or on the speaker
+                }
+                if self.source_want.is_some_and(|m| m as i64 == byte(0)) {
+                    self.source_want = None;
+                    self.start_timer(TimerKind::Redraw, 300);
+                }
+                #[cfg(windows)]
+                if std::mem::take(&mut self.usb_check) && byte(0) == 0 && !self.noise.on {
+                    self.switch_source(WORK_USB, 100);
+                    self.start_timer(TimerKind::UsbCheck, 15_000);
+                }
+            }
             0x15 => self.set_info("sdCard", json!(byte(0))),
             0x06 => self.set_info("level06", json!(byte(0))),
             0x76 => {
@@ -1275,6 +1437,16 @@ impl Controller {
                     let command = o.get("Command").and_then(|c| c.as_str()).unwrap_or("").to_string();
                     if command.starts_with("Tomato/") {
                         interesting = false;
+                    }
+                    if command == "Alarm/DevUpdate" && o.get("EnableFlag").and_then(Value::as_i64) == Some(0) {
+                        let id = o.get("AlarmId").and_then(Value::as_i64);
+                        if let Some(a) = self.alarms.iter_mut().find(|a| a.once() && Some(Alarm::id(a.slot)) == id) {
+                            a.on = false; // it rang
+                            self.alarms_changed();
+                        }
+                    }
+                    if command == "WhiteNoise/Get" {
+                        self.noise.on = o.get("OnOff").and_then(Value::as_i64) == Some(1);
                     }
                     if !command.is_empty() {
                         self.set_info(&format!("json:{command}"), o);
@@ -1323,6 +1495,7 @@ impl Controller {
                 self.live_frames_sent += 1;
                 let title = self.device_live().and_then(|m| self.modes.get(m)).map(|s| s.mode.title()).unwrap_or("");
                 self.last_transfer = tr!("app.transfer.live", title = title, kb = kb(bytes), ms = ms);
+                self.save_own_clock();
             }
             if self.live_pending && self.device_live().is_some() && !self.overlay_active && !self.interrupted {
                 self.submit_live();
@@ -1447,6 +1620,13 @@ impl Controller {
 
     /// The rule for sleep, shutdown or quitting. The user's own values stay as they are.
     fn leave(&mut self, event: &str) {
+        // what we sent is a film of one minute: hand over to the clock the speaker runs itself
+        if self.conn == Conn::Connected && self.device_live() == Some("clock") && self.settings.string("clock/onSpeaker", "").ends_with(&self.mac) {
+            self.command_bytes(0x18, protocol::time_args(&Local::now().naive_local()));
+            // it picks the hour digits by its own setting
+            self.send_json(json!({"Command": "Sys/SetConf", "Time24Flag": !crate::i18n::twelve_hours() as u8}));
+            self.send_json(protocol::SpeakerClock::select());
+        }
         let Some(set) = self.system_rule(event).map(|r| r.set).filter(|_| self.conn == Conn::Connected) else { return };
         if let Some(v) = set.volume {
             self.command_bytes(0x08, vec![v.min(15)]);
@@ -1593,8 +1773,8 @@ impl Controller {
                 let next = self.device_live().and_then(|cur| ids.iter().position(|id| *id == cur)).map_or(0, |i| (i + 1) % ids.len());
                 self.command(Command::ShowLive(ids[next].to_string()));
             }
-            "brighter" => self.command(Command::SetBrightness((self.brightness + 10).min(100))),
-            "dimmer" => self.command(Command::SetBrightness(self.brightness.saturating_sub(10).max(5))),
+            "brighter" => self.command(Command::SetBrightness((self.brightness_now() + 10).min(100))),
+            "dimmer" => self.command(Command::SetBrightness(self.brightness_now().saturating_sub(10).max(5))),
             _ => {
                 let to_usb = !self.sound_links.on_usb;
                 let there = if to_usb { self.sound_links.usb } else { self.sound_links.bluetooth };
@@ -1613,8 +1793,23 @@ impl Controller {
         }
     }
 
+    /// Keeps the clock in the speaker's memory the same as ours; [`Self::leave`] shows it.
+    fn save_own_clock(&mut self) {
+        let Some(own) = self.device_live().and_then(|m| self.modes.get(m)).and_then(|s| s.mode.speaker_clock()) else { return };
+        let own = own.encode(Local::now().timestamp());
+        let name = own.name.clone();
+        // one try per look and run: the memory wears, and a speaker that refused will refuse again
+        if self.own_clock_tried != name && self.settings.string("clock/onSpeaker", "") != format!("{name} {}", self.mac) {
+            self.own_clock_tried = name;
+            self.worker.save_clock(own);
+        }
+    }
+
     fn submit_live(&mut self) {
         let Some(id) = self.device_live() else { return };
+        if self.game {
+            return;
+        }
         if self.overlay_active || self.interrupted || self.live_job != 0 {
             self.live_pending = true; // taken when the link is free: latest wins
             return;
@@ -1629,6 +1824,9 @@ impl Controller {
     // ------------------------------------------------------------------ overlays
 
     fn show_overlay(&mut self, frame: Frame, ms: u64) {
+        if self.game {
+            return;
+        }
         self.begin_overlay(ms);
         self.submit(vec![frame], 1000, 9, ColorDepth::Full, false);
     }
@@ -2050,7 +2248,10 @@ impl Controller {
     }
 
     fn play_sound(&mut self, state: ClaudeState, variant: &str) {
-        let samples = sound::padded(state, variant);
+        self.play_samples(sound::padded(state, variant));
+    }
+
+    fn play_samples(&mut self, samples: Vec<f32>) {
         if samples.is_empty() {
             return; // «no sound» for this state
         }
@@ -2078,6 +2279,7 @@ impl Controller {
         if alerting && !self.interrupted && (self.mode != DisplayMode::Idle || self.covered()) {
             self.save_idle_content();
             self.interrupted = true;
+            self.game = false;
             self.screen.paused = true;
             self.update_rotation_pause();
             if !self.overlay_active {
@@ -2215,6 +2417,9 @@ impl Controller {
     fn on_sound_links(&mut self, l: crate::api::SoundLinks, default: Option<String>) {
         let changed = (l.usb, l.bluetooth) != (self.sound_links.usb, self.sound_links.bluetooth);
         let before = std::mem::replace(&mut self.sound_links, l);
+        if l.usb && !before.usb {
+            self.settings.set_bool("device/usbSeen", true);
+        }
         let Some(usb) = self.sound_route.usb else {
             let back = self.sound_route.keep.check(&before, &l, default, SoundRoute::SETTLE);
             if let Some(id) = back.filter(|id| crate::platform::win_audio::is_connected(id)) {
@@ -2698,8 +2903,47 @@ impl Controller {
                 | Command::Scoreboard { .. }
         ) {
             self.skip_rule();
+            self.game = matches!(c, Command::Builtin(Builtin::Tetris | Builtin::Game2 | Builtin::Game3));
         }
         match c {
+            Command::SetAlarm(mut a) => {
+                a.at = a.next(&Local::now());
+                self.send_json(a.request());
+                match self.alarms.iter_mut().find(|x| x.slot == a.slot) {
+                    Some(x) => *x = a,
+                    None => self.alarms.push(a),
+                }
+                self.alarms_changed();
+            }
+            Command::RemoveAlarm(slot) => {
+                self.alarms.retain(|a| a.slot != slot);
+                self.send_json(json!({"Command": "Alarm/Del", "AlarmId": Alarm::id(slot)}));
+                self.alarms_changed();
+            }
+            Command::ListenAlarm { sound, volume } => {
+                self.send_json(json!({"Command": "Alarm/Listen", "SoundType": sound, "StartFlag": 1, "Volume": volume}));
+                self.start_timer(TimerKind::ListenEnd, 5000);
+            }
+            Command::SetNoise(n) => {
+                let source = self.device_info.get("workMode").and_then(Value::as_i64);
+                if let Some(m) = source.filter(|m| n.on && !self.noise.on && *m != WORK_NOISE) {
+                    self.noise_from = m as u8;
+                    self.settings.set_int("noise/from", m);
+                }
+                if n.on && !self.noise.on {
+                    self.noise_since = Instant::now();
+                }
+                let ended = self.noise.on && !n.on;
+                self.noise = n;
+                self.settings.set_int("noise/minutes", n.minutes as i64);
+                for (i, v) in n.volume.iter().enumerate() {
+                    self.settings.set_int(&format!("noise/volume{i}"), *v as i64);
+                }
+                self.send_json(json!({"Command": "WhiteNoise/Set", "OnOff": n.on as u8, "Time": n.minutes, "EndStatus": 0, "Volume": n.volume}));
+                if ended {
+                    self.noise_ended();
+                }
+            }
             Command::SetNight(n) => {
                 self.night = n;
                 self.settings.set_bool("night/enabled", n.enabled);
@@ -2745,7 +2989,7 @@ impl Controller {
                 }
             }
             Command::SetPage(p) => {
-                self.page = p.min(5);
+                self.page = p.min(crate::ui::PAGE_COUNT - 1);
                 self.settings.set_int("ui/page", self.page as i64);
             }
             Command::SetTheme(t) => {
@@ -2773,7 +3017,7 @@ impl Controller {
             }
             Command::SetBrightness(v) => {
                 let v = v.min(100);
-                if v != self.brightness || self.rule_set.brightness.is_some() {
+                if v != self.brightness || v != self.brightness_now() || self.rule_set.brightness.is_some() {
                     self.brightness = v;
                     self.rule_set.brightness = None;
                     self.settings.set_int("device/brightness", v as i64);
@@ -2821,8 +3065,18 @@ impl Controller {
                 Builtin::Tetris => self.command_bytes(0xa0, vec![0x01, 0x00]),
                 Builtin::Game2 => self.command_bytes(0xa0, vec![0x01, 0x01]),
                 Builtin::Game3 => self.command_bytes(0xa0, vec![0x01, 0x05]),
-                Builtin::ExitGame => self.command_bytes(0xa0, vec![0x00, 0x00]),
+                Builtin::ExitGame => {
+                    self.command_bytes(0xa0, vec![0x00, 0x00]);
+                    self.submit_live();
+                }
             },
+            // a command of its own: the START screen ignores the keys
+            Command::GameKey(0, down) => {
+                if down {
+                    self.command_bytes(0x88, vec![]);
+                }
+            }
+            Command::GameKey(key, down) => self.command_bytes(if down { 0x17 } else { 0x21 }, vec![key]),
             Command::Scoreboard { red, blue } => {
                 let (r, b) = (red.min(999).to_le_bytes(), blue.min(999).to_le_bytes());
                 self.command_bytes(0x72, vec![0x01, 0x01, r[0], r[1], b[0], b[1]]);
@@ -3443,6 +3697,8 @@ impl Controller {
             Some(1) => "FM".into(),
             Some(2) => "Line-in".into(),
             Some(3) => "SD".into(),
+            Some(7) => "USB".into(),
+            Some(WORK_NOISE) => tr!("device_page.noise.title").into(),
             Some(n) => tr!("app.reported.source_mode", n = n),
             None => dash(),
         };
@@ -3542,6 +3798,8 @@ impl Controller {
             overlay: self.overlay_active,
             away: self.away,
             night: self.night,
+            noise: self.noise,
+            alarms: self.alarms.clone(),
             rules: crate::api::AppRules { system: self.system_rules.clone(), list: self.app_rules.clone(), programs: self.front.programs.clone() },
             hotkeys: crate::api::HotkeysView { enabled: self.settings.bool("hotkeys/enabled", false), keys: self.hotkey_texts(), failed: self.hotkeys_failed.clone() },
             on_screen,
@@ -3554,7 +3812,7 @@ impl Controller {
                 audio_connected: self.audio_connected,
                 sound_links: crate::api::SoundLinks { fallback: self.sound_route.fallback, choice: self.sound_route.usb, ..self.sound_links },
                 screen_on: self.device_info.get("screenOn").and_then(|v| v.as_bool()).unwrap_or(true),
-                brightness: self.brightness,
+                brightness: self.brightness_now(),
                 volume: self.speaker_volume(),
                 windows_volume: self.windows_volume.filter(|_| self.sound_links.on_usb).map(|v| (v * 100.0).round() as u8),
                 playing: self.device_info.get("playing").and_then(|v| v.as_bool()),

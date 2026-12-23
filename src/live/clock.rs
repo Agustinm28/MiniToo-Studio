@@ -6,7 +6,10 @@ use crate::canvas::{r, Align, Canvas, LineCap, LineJoin, R};
 use crate::color::Color;
 use crate::fonts::FontSpec;
 use crate::frame::{Frame, HEIGHT, WIDTH};
-use chrono::{Duration as ChronoDuration, NaiveDateTime, Timelike};
+use crate::i18n::tr;
+use crate::settings::Settings;
+use crate::protocol::{clock_field as field, ClockPicture, SpeakerClock};
+use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime, Timelike};
 use std::time::Duration;
 use tiny_skia::PathBuilder;
 
@@ -14,7 +17,7 @@ const TICK: u64 = 1;
 const WEATHER: u64 = 2;
 /// search debounce timers: `SEARCH_BASE + serial`
 const SEARCH_BASE: u64 = 1 << 32;
-const WEATHER_EVERY: Duration = Duration::from_secs(15 * 60);
+pub(super) const WEATHER_EVERY: Duration = Duration::from_secs(15 * 60);
 const SEARCH_URL: &str = "https://geocoding-api.open-meteo.com/v1/search";
 const FORECAST_URL: &str = "https://api.open-meteo.com/v1/forecast";
 
@@ -76,12 +79,7 @@ impl Clock {
         self.loaded = true;
         let s = &*cx.settings;
         self.style = s.int("clock/style", 1).clamp(0, 2);
-        self.city = s.opt_string("clock/city").map(|name| City {
-            name,
-            region: s.string("clock/region", ""),
-            lat: s.float("clock/lat", 0.0),
-            lon: s.float("clock/lon", 0.0),
-        });
+        self.city = saved_city(s);
     }
 
     /// Face style (0 «Небо», 1 «Неон», 2 «Пиксели»), for offscreen rendering.
@@ -189,6 +187,89 @@ impl Clock {
         });
     }
 
+    /// The face without weather (it would go stale) for the speaker's own memory. The year, and in
+    /// «Небо» the night, are fixed: the speaker has no pictures for them. No seconds bar either.
+    fn own_clock(&self, now: NaiveDateTime) -> SpeakerClock {
+        let twelve = crate::i18n::twelve_hours();
+        let hours = if twelve { "%-I:%M" } else { "%H:%M" };
+        let mut lines = Vec::new();
+        let mut pictures = Vec::new();
+        let base: Box<dyn Fn(u32) -> Canvas> = match self.style {
+            2 => {
+                let mut date = tr("date.short").to_string();
+                if twelve {
+                    date = tr!("clock.pixel.date_ampm", ampm = "%p", date = date);
+                }
+                let font = FontSpec::bold(10.0).no_aa();
+                lines.push(Line::new(&now, &date, r(0.0, 76.0, 160.0, font.height().ceil()), font, Color::hex(0xe6d2be), true, false));
+                Box::new(|second| {
+                    let mut c = Canvas::device();
+                    pixel_base(&mut c, 22, second, 0);
+                    for i in [0, 4, 9, 13] {
+                        pixel_digit(&mut c, None, PIXEL_X + i * 8, 22);
+                    }
+                    c
+                })
+            }
+            style => {
+                let neon = style == 1;
+                let (rect, px, color) = if neon { (r(12.0, 30.0, 136.0, 50.0), 38.0, Color::hex(0xff3cac)) } else { (r(0.0, 26.0, 160.0, 46.0), 42.0, Color::WHITE) };
+                if neon {
+                    let date = format!("{} %a", crate::i18n::date_pattern());
+                    lines.push(Line::new(&now, &date, r(0.0, 4.0, 160.0, 18.0), FontSpec::bold(12.0), Color::hex(0x38e8ff), false, true));
+                } else {
+                    lines.push(Line::new(&now, tr("date.long"), r(0.0, 72.0, 160.0, 16.0), FontSpec::sans(11.0), Color::hex(0xcdd7f0), false, false));
+                }
+                if twelve {
+                    // as in `time_text`, with room for the widest time
+                    let mark = FontSpec::bold((px * 0.3f32).round().max(9.0));
+                    let mark_w = Canvas::text_width("AM", mark).max(Canvas::text_width("PM", mark)).ceil() + 2.0;
+                    let digits = Line::new(&now, hours, r(rect.x + 3.0, rect.y, rect.w - 9.0 - mark_w, rect.h), FontSpec::bold(px), color, false, neon);
+                    let end = digits.parts.last().map_or(0.0, |(_, x, w)| x + w);
+                    let base = rect.y + ((rect.h - digits.font.height()) / 2.0).round() + digits.font.ascent().round();
+                    let y = base - mark.ascent().round();
+                    lines.push(Line::new(&now, "%p", r(end + 3.0, y, mark_w, mark.height().ceil()), mark, color, false, neon));
+                    lines.push(digits);
+                } else {
+                    lines.push(Line::new(&now, hours, rect, FontSpec::bold(px), color, false, neon));
+                }
+                Box::new(move |second| {
+                    let mut c = Canvas::device();
+                    if neon {
+                        neon_base(&mut c);
+                        heartbeat(&mut c, second);
+                    } else {
+                        c.vgradient(0.0, 0.0, WIDTH as f32, HEIGHT as f32, Color::hex(0x0a0e24), Color::hex(0x1e224a));
+                    }
+                    c
+                })
+            }
+        };
+        let still = |second: u32| {
+            let mut c = base(second);
+            for line in &lines {
+                line.fixed(&mut c, second);
+            }
+            c
+        };
+        if self.style == 2 {
+            for (f, i) in [(field::HOUR_TENS, 0), (field::HOUR_UNITS, 4), (field::MINUTE_TENS, 9), (field::MINUTE_UNITS, 13)] {
+                let x = PIXEL_X + i * 8;
+                let draw = |d: u32| {
+                    let mut c = still(0);
+                    // 12-hour time has no leading zero
+                    pixel_digit(&mut c, Some(d).filter(|d| *d > 0 || !twelve || i > 0), x, 22);
+                    c.to_frame()
+                };
+                pictures.push(ClockPicture { field: f, x: x as usize, y: 22, w: 22, h: 38, values: (0..10).map(draw).collect() });
+            }
+        }
+        for line in &lines {
+            pictures.extend(line.pictures(&still));
+        }
+        SpeakerClock { background: shortest_period((0..60).map(|s| still(s).to_frame()).collect()), pictures }
+    }
+
     // ------------------------------------------------------------------ faces
 
     fn render_sky(&self, now: NaiveDateTime) -> Frame {
@@ -219,37 +300,12 @@ impl Clock {
     fn render_neon(&self, now: NaiveDateTime) -> Frame {
         let pink = Color::hex(0xff3cac);
         let cyan = Color::hex(0x38e8ff);
-        let grid = Color::hex(0x280e34);
         let mut c = Canvas::device();
-        c.fill(Color::hex(0x06040e));
-        // faint perspective grid at the bottom, like a synthwave floor
-        let mut y = 96;
-        while y < HEIGHT as i32 {
-            c.line(0.0, y as f32, WIDTH as f32, y as f32, 1.0, grid);
-            y += 8;
-        }
-        let mut x = -80;
-        while x <= 240 {
-            c.line(80.0 + (x as f32 - 80.0) * 0.35, 96.0, x as f32, HEIGHT as f32, 1.0, grid);
-            x += 20;
-        }
+        neon_base(&mut c);
 
         let date_font = FontSpec::bold(12.0);
         let date = format!("{} {}", crate::i18n::date_numeric(&now), crate::i18n::weekday_short(&now));
         glow_text(&mut c, r(0.0, 4.0, 160.0, 18.0), &Canvas::elide(&date, date_font, 154.0), date_font, cyan);
-        // dotted cyan line (Qt DotLine, 1 px pen on y = 25 → two half-lit rows)
-        c.blend_pixel(13, 24, cyan.with_alpha(64));
-        c.blend_pixel(13, 25, cyan.with_alpha(64));
-        let mut x = 16;
-        while x <= 145 {
-            c.blend_pixel(x, 24, cyan.with_alpha(128));
-            c.blend_pixel(x, 25, cyan.with_alpha(128));
-            x += 3;
-        }
-
-        if let Some(frame) = Canvas::round_rect_path(12.0, 30.0, 136.0, 50.0, 7.0) {
-            glow_path(&mut c, &frame, pink, 2.0);
-        }
         // the colon blinks: the digits stay put, only the colon goes
         let colon = now.second() % 2 == 1;
         time_text(&mut c, r(12.0, 30.0, 136.0, 50.0), &now, 38.0, pink, |c, rect, s, f, col| {
@@ -264,73 +320,25 @@ impl Clock {
             let mm = format!("↑{}°  ↓{}°", qround(w.tmax), qround(w.tmin));
             glow_text(&mut c, r(10.0, 106.0, 140.0, 16.0), &mm, FontSpec::sans(10.0), Color::hex(0xff96d2));
         } else {
-            // heartbeat line
-            let base = 104.0;
-            let shift = (now.second() % 4 * 6) as i32;
-            let mut pb = PathBuilder::new();
-            pb.move_to(10.0, base);
-            let mut x = 10.0f32;
-            while x < 150.0 {
-                let k = (x as i32 + shift) % 48;
-                let y = match k {
-                    20 => base - 14.0,
-                    24 => base + 9.0,
-                    28 => base - 4.0,
-                    _ => base,
-                };
-                pb.line_to(x, y);
-                x += 4.0;
-            }
-            if let Some(path) = pb.finish() {
-                glow_path(&mut c, &path, cyan, 1.5);
-            }
+            heartbeat(&mut c, now.second());
         }
         c.to_frame()
     }
 
     fn render_pixel(&self, now: NaiveDateTime) -> Frame {
         let lit = Color::hex(0xff7a42);
-        let dim = Color::hex(0x1a110e);
         let mut c = Canvas::device();
-        c.aa = false;
-        c.fill(Color::hex(0x0a0706));
-        let (cell, dot) = (8, 6);
         let top = if self.weather.is_some() { 10 } else { 22 };
-        let digit = |c: &mut Canvas, d: u32, x0: i32| {
-            for (row, line) in DIGITS[d as usize].iter().enumerate() {
-                for (col, ch) in line.chars().enumerate() {
-                    let color = if ch == '#' { lit } else { dim };
-                    c.fill_rect((x0 + col as i32 * cell) as f32, (top + row as i32 * cell) as f32, dot as f32, dot as f32, color);
-                }
-            }
-        };
-        let x0 = (WIDTH as i32 - (4 * 3 * cell + 3 * cell + cell)) / 2 + 1;
+        pixel_base(&mut c, top, now.second(), now.second() / 2);
         let twelve = crate::i18n::twelve_hours();
         let hour = if twelve { (now.hour() + 11) % 12 + 1 } else { now.hour() };
-        if hour >= 10 || !twelve {
-            digit(&mut c, hour / 10, x0);
-        } else {
-            // 12-hour time has no leading zero: the cells of the first digit stay dark
-            for row in 0..5 {
-                for col in 0..3 {
-                    c.fill_rect((x0 + col * cell) as f32, (top + row * cell) as f32, dot as f32, dot as f32, dim);
-                }
-            }
-        }
-        digit(&mut c, hour % 10, x0 + 4 * cell);
-        let colon = if now.second() % 2 == 0 { lit } else { dim };
-        c.fill_rect((x0 + 8 * cell) as f32, (top + cell) as f32, dot as f32, dot as f32, colon);
-        c.fill_rect((x0 + 8 * cell) as f32, (top + 3 * cell) as f32, dot as f32, dot as f32, colon);
-        digit(&mut c, now.minute() / 10, x0 + 9 * cell);
-        digit(&mut c, now.minute() % 10, x0 + 13 * cell);
+        // 12-hour time has no leading zero: the cells of the first digit stay dark
+        pixel_digit(&mut c, Some(hour / 10).filter(|d| *d > 0 || !twelve), PIXEL_X, top);
+        pixel_digit(&mut c, Some(hour % 10), PIXEL_X + 4 * 8, top);
+        pixel_digit(&mut c, Some(now.minute() / 10), PIXEL_X + 9 * 8, top);
+        pixel_digit(&mut c, Some(now.minute() % 10), PIXEL_X + 13 * 8, top);
 
-        // seconds as a row of dashes
-        let y = top + 5 * cell + 6;
-        for i in 0..30 {
-            let color = if (i as u32) < now.second() / 2 { lit.darker(1.2) } else { dim };
-            c.fill_rect((5 + i * 5) as f32, y as f32, 3.0, 2.0, color);
-        }
-
+        let y = top + 46;
         let date = crate::i18n::date_short(&now).to_uppercase();
         let date = match crate::i18n::am_pm(&now) {
             Some(m) => tr!("clock.pixel.date_ampm", ampm = m, date = date),
@@ -446,6 +454,10 @@ impl LiveMode for Clock {
         Some((self.minute_frames(now), 1000))
     }
 
+    fn speaker_clock(&self) -> Option<SpeakerClock> {
+        Some(self.own_clock(chrono::Local::now().naive_local()))
+    }
+
     fn command(&mut self, cx: &mut ModeCx, cmd: ModeCommand) {
         self.ensure_loaded(cx);
         // timers and requests only run while the mode is acquired; the host drops them otherwise
@@ -533,16 +545,27 @@ pub fn format_region(name: &str, fields: &[String]) -> String {
     out.join(", ")
 }
 
+/// The city of the weather, one for all modes.
+pub(super) fn saved_city(s: &Settings) -> Option<City> {
+    let name = s.opt_string("clock/city").filter(|n| !n.is_empty())?;
+    Some(City { name, region: s.string("clock/region", ""), lat: s.float("clock/lat", 0.0), lon: s.float("clock/lon", 0.0) })
+}
+
 async fn fetch_forecast(http: &reqwest::Client, lat: f64, lon: f64) -> Result<Weather, String> {
-    let (lat, lon) = (lat.to_string(), lon.to_string());
+    let v = forecast_json(http, lat, lon, "temperature_2m_max,temperature_2m_min", 1).await?;
+    parse_forecast(&v).ok_or_else(|| tr!("clock.error.reply").to_string())
+}
+
+pub(super) async fn forecast_json(http: &reqwest::Client, lat: f64, lon: f64, daily: &str, days: usize) -> Result<serde_json::Value, String> {
+    let (lat, lon, days) = (lat.to_string(), lon.to_string(), days.to_string());
     let url = reqwest::Url::parse_with_params(
         FORECAST_URL,
         &[
             ("latitude", lat.as_str()),
             ("longitude", lon.as_str()),
             ("current", "temperature_2m,weather_code,is_day"),
-            ("daily", "temperature_2m_max,temperature_2m_min"),
-            ("forecast_days", "1"),
+            ("daily", daily),
+            ("forecast_days", days.as_str()),
             ("timezone", "auto"),
         ],
     )
@@ -551,8 +574,7 @@ async fn fetch_forecast(http: &reqwest::Client, lat: f64, lon: f64) -> Result<We
     if !resp.status().is_success() {
         return Err(tr!("clock.error.http", status = resp.status().as_u16()));
     }
-    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    parse_forecast(&v).ok_or_else(|| tr!("clock.error.reply").to_string())
+    resp.json().await.map_err(|e| e.to_string())
 }
 
 fn net_error(e: reqwest::Error) -> String {
@@ -599,7 +621,7 @@ pub fn weather_text(code: i64) -> &'static str {
 }
 
 /// `qRound`: half away from zero.
-fn qround(v: f64) -> i64 {
+pub(super) fn qround(v: f64) -> i64 {
     v.round() as i64
 }
 
@@ -642,6 +664,193 @@ const DIGITS: [[&str; 5]; 10] = [
     ["###", "#.#", "###", "#.#", "###"],
     ["###", "#.#", "###", "..#", "###"],
 ];
+
+/// Left edge of the first digit of the LED-matrix face; cells are 8 px apart.
+const PIXEL_X: i32 = 17;
+
+/// A digit of the LED-matrix face, or its dark cells.
+fn pixel_digit(c: &mut Canvas, d: Option<u32>, x0: i32, top: i32) {
+    for row in 0..5 {
+        for col in 0..3 {
+            let on = d.is_some_and(|d| DIGITS[d as usize][row as usize].as_bytes()[col as usize] == b'#');
+            let color = Color::hex(if on { 0xff7a42 } else { 0x1a110e });
+            c.fill_rect((x0 + col * 8) as f32, (top + row * 8) as f32, 6.0, 6.0, color);
+        }
+    }
+}
+
+/// The LED-matrix face without digits and text; `dashes` of 30 are lit.
+fn pixel_base(c: &mut Canvas, top: i32, second: u32, dashes: u32) {
+    let lit = Color::hex(0xff7a42);
+    let dim = Color::hex(0x1a110e);
+    c.aa = false;
+    c.fill(Color::hex(0x0a0706));
+    let colon = if second % 2 == 0 { lit } else { dim };
+    for row in [1, 3] {
+        c.fill_rect((PIXEL_X + 8 * 8) as f32, (top + row * 8) as f32, 6.0, 6.0, colon);
+    }
+    // seconds as a row of dashes
+    for i in 0..30 {
+        let color = if i < dashes { lit.darker(1.2) } else { dim };
+        c.fill_rect((5 + i * 5) as f32, (top + 46) as f32, 3.0, 2.0, color);
+    }
+}
+
+/// The neon face without text.
+fn neon_base(c: &mut Canvas) {
+    let pink = Color::hex(0xff3cac);
+    let cyan = Color::hex(0x38e8ff);
+    let grid = Color::hex(0x280e34);
+    c.fill(Color::hex(0x06040e));
+    // faint perspective grid at the bottom, like a synthwave floor
+    let mut y = 96;
+    while y < HEIGHT as i32 {
+        c.line(0.0, y as f32, WIDTH as f32, y as f32, 1.0, grid);
+        y += 8;
+    }
+    let mut x = -80;
+    while x <= 240 {
+        c.line(80.0 + (x as f32 - 80.0) * 0.35, 96.0, x as f32, HEIGHT as f32, 1.0, grid);
+        x += 20;
+    }
+    // dotted cyan line (Qt DotLine, 1 px pen on y = 25 → two half-lit rows)
+    c.blend_pixel(13, 24, cyan.with_alpha(64));
+    c.blend_pixel(13, 25, cyan.with_alpha(64));
+    let mut x = 16;
+    while x <= 145 {
+        c.blend_pixel(x, 24, cyan.with_alpha(128));
+        c.blend_pixel(x, 25, cyan.with_alpha(128));
+        x += 3;
+    }
+
+    if let Some(frame) = Canvas::round_rect_path(12.0, 30.0, 136.0, 50.0, 7.0) {
+        glow_path(c, &frame, pink, 2.0);
+    }
+}
+
+fn heartbeat(c: &mut Canvas, second: u32) {
+    let base = 104.0;
+    let shift = (second % 4 * 6) as i32;
+    let mut pb = PathBuilder::new();
+    pb.move_to(10.0, base);
+    let mut x = 10.0f32;
+    while x < 150.0 {
+        let k = (x as i32 + shift) % 48;
+        let y = match k {
+            20 => base - 14.0,
+            24 => base + 9.0,
+            28 => base - 4.0,
+            _ => base,
+        };
+        pb.line_to(x, y);
+        x += 4.0;
+    }
+    if let Some(path) = pb.finish() {
+        glow_path(c, &path, Color::hex(0x38e8ff), 1.5);
+    }
+}
+
+/// A line of text the speaker fills in: fixed texts and places for its fields.
+struct Line {
+    /// field (0 = fixed text) with the text of every value, left edge, width
+    parts: Vec<((u8, Vec<String>), f32, f32)>,
+    rect: R,
+    font: FontSpec,
+    color: Color,
+    glow: bool,
+}
+
+impl Line {
+    /// `pattern` as in [`crate::i18n::format_date`]. The font shrinks until every value fits.
+    fn new(now: &NaiveDateTime, pattern: &str, rect: R, mut font: FontSpec, color: Color, upper: bool, glow: bool) -> Self {
+        let day = |m: u32, d: u32| NaiveDate::from_ymd_opt(2023, m, d).and_then(|d| d.and_hms_opt(0, 0, 0)).unwrap_or(*now);
+        let digits = |blank_zero: bool| (0..10).map(|d| if d == 0 && blank_zero { String::new() } else { d.to_string() }).collect::<Vec<_>>();
+        let mut texts: Vec<(u8, Vec<String>)> = Vec::new();
+        let mut it = pattern.chars().peekable();
+        while let Some(ch) = it.next() {
+            if ch != '%' {
+                match texts.last_mut() {
+                    Some((0, t)) => t[0].push(ch),
+                    _ => texts.push((0, vec![ch.to_string()])),
+                }
+                continue;
+            }
+            let bare = it.next_if_eq(&'-').is_some();
+            let Some(kind) = it.next() else { break };
+            let code = format!("%{}{kind}", if bare { "-" } else { "" });
+            match kind {
+                'H' | 'I' => texts.extend([(field::HOUR_TENS, digits(bare)), (field::HOUR_UNITS, digits(false))]),
+                'M' => texts.extend([(field::MINUTE_TENS, digits(false)), (field::MINUTE_UNITS, digits(false))]),
+                'd' | 'e' => texts.extend([(field::DAY_TENS, digits(bare || kind == 'e')), (field::DAY_UNITS, digits(false))]),
+                'm' | 'b' | 'B' => texts.push((field::MONTH, (1..=12).map(|m| crate::i18n::format_date(&day(m, 1), &code)).collect())),
+                // 1 January 2023 is a Sunday
+                'a' | 'A' => texts.push((field::WEEKDAY, (1..=7).map(|d| crate::i18n::format_date(&day(1, d), &code)).collect())),
+                'p' => texts.push((field::AM_PM, vec![tr("time.am").to_string(), tr("time.pm").to_string()])),
+                _ => texts.push((0, vec![crate::i18n::format_date(now, &code)])),
+            }
+        }
+        if upper {
+            texts.iter_mut().flat_map(|(_, t)| t).for_each(|t| *t = t.to_uppercase());
+        }
+        let widths = |font: FontSpec| -> Vec<f32> {
+            texts.iter().map(|(_, t)| t.iter().map(|t| Canvas::text_width(t, font)).fold(0.0, f32::max).ceil()).collect()
+        };
+        let mut w = widths(font);
+        while font.px > 6.0 && (w.iter().sum::<f32>() > rect.w - 2.0 || w.iter().any(|w| *w > 64.0)) {
+            font.px -= 1.0;
+            w = widths(font);
+        }
+        let mut x = (rect.x + (rect.w - w.iter().sum::<f32>()) / 2.0).round();
+        let mut parts = Vec::new();
+        for (t, w) in texts.into_iter().zip(w) {
+            parts.push((t, x, w));
+            x += w;
+        }
+        Line { parts, rect, font, color, glow }
+    }
+
+    fn draw(&self, c: &mut Canvas, text: &str, x: f32) {
+        let rect = r(x, self.rect.y, Canvas::text_width(text, self.font).ceil(), self.rect.h);
+        if self.glow {
+            glow_text(c, rect, text, self.font, self.color);
+        } else {
+            c.text(rect, Align::CENTER, text, self.font, self.color);
+        }
+    }
+
+    /// The texts that do not change; the colon blinks in the neon face.
+    fn fixed(&self, c: &mut Canvas, second: u32) {
+        for ((f, t), x, _) in &self.parts {
+            if *f == 0 && !(self.glow && t[0] == ":" && second % 2 == 0) {
+                self.draw(c, &t[0], *x);
+            }
+        }
+    }
+
+    fn pictures(&self, still: &dyn Fn(u32) -> Canvas) -> Vec<ClockPicture> {
+        let last = self.parts.len() - 1;
+        let places = self.parts.iter().enumerate().filter(|(_, ((f, _), ..))| *f != 0);
+        places
+            .map(|(i, ((f, texts), x, w))| ClockPicture {
+                field: *f,
+                x: *x as usize,
+                y: self.rect.y as usize,
+                w: *w as usize,
+                h: self.rect.h as usize,
+                values: texts
+                    .iter()
+                    .map(|t| {
+                        let mut c = still(0);
+                        // short names stay next to the rest of the line
+                        let free = if i == last && i > 0 { 0.0 } else { (w - Canvas::text_width(t, self.font).ceil()).max(0.0) };
+                        self.draw(&mut c, t, x + free);
+                        c.to_frame()
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+}
 
 /// Text with a soft halo: 6 shifted copies at alpha 55, then the text itself.
 fn glow_text(c: &mut Canvas, rect: R, s: &str, font: FontSpec, color: Color) {
@@ -825,6 +1034,55 @@ mod tests {
         c.set_style(1);
         c.set_weather(Some(Weather { temp: 9.5, code: 2, is_day: false, tmax: 14.1, tmin: 5.1 }));
         assert_eq!(c.minute_frames(at(12, 30, 10)).len(), 2);
+    }
+
+    use chrono::Datelike;
+
+    /// What the speaker shows at `t`, put together from the pictures like it does.
+    fn assembled(own: &SpeakerClock, t: NaiveDateTime) -> Frame {
+        let mut rgb = own.background[t.second() as usize % own.background.len()].rgb().to_vec();
+        for p in &own.pictures {
+            let v = match p.field {
+                field::HOUR_TENS => t.hour() / 10,
+                field::HOUR_UNITS => t.hour() % 10,
+                field::MINUTE_TENS => t.minute() / 10,
+                field::MINUTE_UNITS => t.minute() % 10,
+                field::DAY_TENS => t.day() / 10,
+                field::DAY_UNITS => t.day() % 10,
+                field::MONTH => t.month0(),
+                field::WEEKDAY => t.weekday().num_days_from_sunday(),
+                f => panic!("field {f}"),
+            };
+            for (y, x) in (p.y..p.y + p.h).flat_map(|y| (p.x..p.x + p.w).map(move |x| (y, x))) {
+                let at = (y * WIDTH as usize + x) * 3;
+                rgb[at..at + 3].copy_from_slice(&p.values[v as usize].pixel(x, y));
+            }
+        }
+        Frame::from_rgb(rgb)
+    }
+
+    #[test]
+    fn speaker_clock_looks_like_the_face() {
+        for style in 0..3 {
+            let mut c = Clock::new();
+            c.set_style(style);
+            let t = at(23, 48, 0);
+            let own = c.own_clock(t);
+            for p in &own.pictures {
+                assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize, "{style}: field {}", p.field);
+            }
+            let (ours, face) = (assembled(&own, t), c.frame_at(t));
+            if let Ok(dir) = std::env::var("CLOCK_PNG") {
+                std::fs::write(format!("{dir}/own{style}.png"), ours.png()).unwrap();
+                std::fs::write(format!("{dir}/face{style}.png"), face.png()).unwrap();
+            }
+            // the date may sit a few pixels aside, the digits of the LED face may not
+            if style == 2 {
+                for (y, x) in (0..70).flat_map(|y| (0..WIDTH as usize).map(move |x| (y, x))) {
+                    assert_eq!(ours.pixel(x, y), face.pixel(x, y), "{x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

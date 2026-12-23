@@ -3,7 +3,7 @@
 
 use super::area;
 use crate::api::{SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
-use crate::live::{City, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, VisualizerView};
+use crate::live::{City, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
 use crate::ui::Cx;
 use crate::ui::pixel::{self, PixStyle};
 use crate::ui::theme::{WHITE, pal};
@@ -31,10 +31,11 @@ const SCROLL_LANE: f32 = 12.0;
 
 pub fn icon_of(id: &str) -> &'static str {
     match id {
-        "clock" => "clock",
+        "clock" | "stopwatch" | "countdown" => "clock",
         "sysmon" => "sysmon",
         "nowplaying" => "music",
         "pomodoro" => "timer",
+        "scoreboard" => "star",
         "claudestats" => "sparkle",
         "github" => "branch",
         "visualizer" => "wave",
@@ -332,6 +333,12 @@ fn clock_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, v: &ClockView) {
     if let Some(i) = picked {
         send_mode(cx, "clock", ModeCommand::ClockStyle(i as i64));
     }
+    city_settings(ui, cx, st, v);
+}
+
+/// The city of the weather, kept by the clock for all modes.
+fn city_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, v: &ClockView) {
+    let p = pal();
     w::row(ui, 34.0, 8.0, |ui| {
         w::pixel_icon(ui, "location", 2, p.text, Some(p.accent));
         let h = 15.0 + if v.city.as_ref().is_some_and(|c| !c.region.is_empty()) { 14.0 } else { 0.0 };
@@ -529,6 +536,70 @@ fn pomodoro_settings(ui: &mut Ui, cx: &mut Cx, v: &PomodoroView) {
         tr!("modes.pomodoro.hint"),
         11.0,
     );
+}
+
+fn timer_settings(ui: &mut Ui, cx: &mut Cx, id: &str, v: &TimerView) {
+    w::row(ui, 33.0, 8.0, |ui| {
+        let k = Key::new(if v.running { tr!("modes.pomodoro.pause") } else { tr!("modes.pomodoro.start") }).icon(if v.running { "pause" } else { "play" }).accent(true);
+        if k.show(ui).clicked() {
+            send_mode(cx, id, ModeCommand::TimerStartPause);
+        }
+        if !v.countdown && Key::new(tr!("modes.stopwatch.lap")).icon("plus").enabled(v.running).show(ui).clicked() {
+            send_mode(cx, id, ModeCommand::StopwatchLap);
+        }
+        if Key::new(tr!("modes.pomodoro.reset")).icon("refresh").show(ui).clicked() {
+            send_mode(cx, id, ModeCommand::TimerReset);
+        }
+    });
+    if v.countdown {
+        let presets = [1u32, 3, 5, 10, 15, 30, 60];
+        let labels: Vec<String> = presets.iter().map(|m| tr!("modes.countdown.preset", n = m)).collect();
+        if let Some(i) = w::flow_keys(ui, None, labels.iter().map(|l| Key::new(l)).collect(), 8.0) {
+            send_mode(cx, id, ModeCommand::CountdownLength(presets[i] * 60));
+        }
+        let (h, m, s) = (v.length / 3600, v.length / 60 % 60, v.length % 60);
+        let rows = [("cd-h", tr!("modes.countdown.hours"), h, 23, 3600), ("cd-m", tr!("modes.countdown.minutes"), m, 59, 60), ("cd-s", tr!("modes.countdown.seconds"), s, 59, 1)];
+        let lw = rows.iter().map(|r| w::text_width(ui, r.1, w::font(13.0))).fold(0.0, f32::max) + 12.0;
+        for (key, label, value, max, unit) in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                label_col(ui, label, lw);
+                if let Some(n) = Spin::new(key, value as i64, 0, max).show(ui) {
+                    send_mode(cx, id, ModeCommand::CountdownLength(v.length - value * unit + n as u32 * unit));
+                }
+            });
+        }
+        w::hint_small(ui, tr!("modes.countdown.hint"), 11.0);
+    }
+    for (i, total) in v.laps.iter().enumerate().rev() {
+        let lap = total - if i > 0 { v.laps[i - 1] } else { 0 };
+        w::text(ui, &tr!("modes.stopwatch.row", n = i + 1, lap = tools::hms(lap), total = tools::hms(*total)), w::mono(13.0), pal().text);
+    }
+}
+
+fn score_settings(ui: &mut Ui, cx: &mut Cx, v: &ScoreView) {
+    let p = pal();
+    let sides = [(tr!("scoreboard.blue"), p.info, v.blue, (1, 0)), (tr!("scoreboard.red"), p.danger, v.red, (0, 1))];
+    let lw = sides.iter().map(|s| w::text_width(ui, s.0, w::bold(13.0))).fold(0.0, f32::max) + 12.0;
+    for (name, color, score, (blue, red)) in sides {
+        w::row(ui, 33.0, 8.0, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(lw, 33.0), Sense::hover());
+            let g = w::galley(ui, name, w::bold(13.0), color);
+            ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, color);
+            if Key::new("").icon("minus").tip("−1").enabled(score > 0).show(ui).clicked() {
+                send_mode(cx, "scoreboard", ModeCommand::ScoreAdd { blue: -blue, red: -red });
+            }
+            let (r, _) = ui.allocate_exact_size(vec2(40.0, 33.0), Sense::hover());
+            let g = w::galley(ui, &score.to_string(), w::bold(16.0), p.text);
+            ui.painter().galley(r.center() - g.size() / 2.0, g, p.text);
+            if Key::new("").icon("plus").tip("+1").accent(true).show(ui).clicked() {
+                send_mode(cx, "scoreboard", ModeCommand::ScoreAdd { blue, red });
+            }
+        });
+    }
+    if Key::new(tr!("modes.scoreboard.reset")).icon("refresh").show(ui).clicked() {
+        send_mode(cx, "scoreboard", ModeCommand::ScoreReset);
+    }
 }
 
 fn github_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, v: &GithubView) {
@@ -881,6 +952,8 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
             (ModeView::Clock(v), _) => clock_settings(ui, cx, st, v),
             (ModeView::NowPlaying(v), _) => player_settings(ui, cx, v),
             (ModeView::Pomodoro(v), _) => pomodoro_settings(ui, cx, v),
+            (ModeView::Timer(v), id) => timer_settings(ui, cx, id, v),
+            (ModeView::Score(v), _) => score_settings(ui, cx, v),
             (ModeView::Github(v), _) => github_settings(ui, cx, st, v),
             (ModeView::Visualizer(v), _) => visualizer_settings(ui, cx, v),
             (ModeView::ClaudeStats(v), _) => claudestats_settings(ui, cx, v, &status),

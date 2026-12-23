@@ -458,6 +458,8 @@ pub struct Snapshot {
     pub rotation: RotationState,
     pub notify: NotifyState,
     pub night: Night,
+    pub noise: Noise,
+    pub alarms: Vec<Alarm>,
     pub rules: AppRules,
     pub hotkeys: HotkeysView,
     pub claude: ClaudeView,
@@ -466,6 +468,83 @@ pub struct Snapshot {
     /// set when the window should be shown (activate from another instance / tray)
     pub show_window_serial: u64,
     pub quit: bool,
+}
+
+/// An alarm kept in the speaker: it rings with the computer off. The speaker does not list its
+/// alarms, so the app remembers those it made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Alarm {
+    pub slot: u8,
+    pub on: bool,
+    /// minutes after midnight
+    pub time: u16,
+    /// from Monday, as the speaker has them; none: it rings once
+    pub days: [bool; 7],
+    /// 0..=100; it starts silent and rises to this
+    pub volume: u8,
+    pub sound: u8,
+    /// Unix time of an alarm that rings once
+    pub at: i64,
+}
+
+impl Alarm {
+    pub const SLOTS: u8 = 8;
+    /// Ids of our own, apart from those of the phone app.
+    const FIRST_ID: i64 = 990_010;
+
+    pub fn id(slot: u8) -> i64 {
+        Self::FIRST_ID + slot as i64
+    }
+
+    pub fn once(&self) -> bool {
+        !self.days.contains(&true)
+    }
+
+    pub fn next<Z: chrono::TimeZone>(&self, now: &chrono::DateTime<Z>) -> i64 {
+        use chrono::{Datelike, Days};
+        (0..=8)
+            .filter_map(|d| now.date_naive().checked_add_days(Days::new(d)))
+            .filter(|d| self.once() || self.days[d.weekday().num_days_from_monday() as usize])
+            .filter_map(|d| now.timezone().from_local_datetime(&d.and_hms_opt(self.time as u32 / 60, self.time as u32 % 60, 0)?).earliest())
+            .map(|t| t.timestamp())
+            .find(|t| *t > now.timestamp())
+            .unwrap_or(0)
+    }
+
+    pub fn request(&self) -> serde_json::Value {
+        serde_json::json!({
+            "Command": "Alarm/Set", "AlarmId": Self::id(self.slot), "AlarmName": "", "AlarmTime": self.at, "EnableFlag": self.on as u8,
+            "RepeatArray": self.days.map(u8::from),
+            // 0 shows the alarm without a sound
+            "SoundSystem": 1, "SoundType": self.sound, "SoundFm": 0, "Volume": self.volume,
+            "ImageFileId": "", "LcdImageArray": [], "EarlyFlag": 0, "Color": "#FFFFFF",
+        })
+    }
+
+    pub fn serialize(&self) -> String {
+        let days: String = self.days.iter().map(|d| if *d { '1' } else { '0' }).collect();
+        format!("{};{};{};{days};{};{};{}", self.slot, self.on as u8, self.time, self.volume, self.sound, self.at)
+    }
+
+    pub fn parse(s: &str) -> Option<Alarm> {
+        let f: Vec<&str> = s.split(';').collect();
+        let [slot, on, time, days, volume, sound, at] = f[..] else { return None };
+        let mut a = Alarm { slot: slot.parse().ok()?, on: on == "1", time: time.parse().ok()?, volume: volume.parse().ok()?, sound: sound.parse().ok()?, at: at.parse().ok()?, ..Default::default() };
+        for (d, c) in a.days.iter_mut().zip(days.chars()) {
+            *d = c == '1';
+        }
+        (a.slot < Self::SLOTS && a.time < 1440 && a.volume <= 100).then_some(a)
+    }
+}
+
+/// The speaker's own white noise: eight sounds that play together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Noise {
+    pub on: bool,
+    /// it stops by itself after these; 0 never
+    pub minutes: u16,
+    /// 0..=100 of each sound
+    pub volume: [u8; 8],
 }
 
 /// Dims or turns off the speaker's screen every day between two times.
@@ -710,6 +789,27 @@ pub struct HotkeysView {
 }
 
 #[cfg(test)]
+mod alarm_tests {
+    use super::Alarm;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn rings_next_and_survives_the_settings() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 8, 0, 0).unwrap(); // a Wednesday
+        let at = |d, h| Utc.with_ymd_and_hms(2026, 12, d, h, 30, 0).unwrap().timestamp();
+        let mut a = Alarm { slot: 2, on: true, time: 9 * 60 + 30, volume: 50, sound: 3, ..Default::default() };
+        assert_eq!(a.next(&now), at(23, 9));
+        a.time = 7 * 60 + 30; // gone for today
+        assert_eq!(a.next(&now), at(24, 7));
+        a.days[2] = true; // Wednesdays
+        assert_eq!(a.next(&now), at(30, 7));
+        a.at = a.next(&now);
+        assert_eq!(Alarm::parse(&a.serialize()), Some(a));
+        assert_eq!(Alarm::parse("9;1;480;0000000;50;0;0"), None);
+    }
+}
+
+#[cfg(test)]
 mod night_tests {
     #[test]
     fn spans_midnight() {
@@ -721,6 +821,9 @@ mod night_tests {
         assert!(!super::Night { enabled: false, ..n(0, 1439) }.covers(5));
     }
 }
+
+/// Keys of the built-in games: left, right, up, down, action; 0 starts the game.
+pub const GAME_KEYS: [u8; 6] = [1, 2, 3, 4, 5, 0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
@@ -760,6 +863,8 @@ pub enum Command {
     ScreenOnOff(bool),
     SyncTime,
     Builtin(Builtin),
+    /// key of a built-in game (see `GAME_KEYS`), pressed or released
+    GameKey(u8, bool),
     Scoreboard { red: u16, blue: u16 },
     /// text card from one of the 12 apps
     DeviceNotifyCard { app: String, text: String },
@@ -771,6 +876,12 @@ pub enum Command {
     SetAwayEnabled(bool),
     SetAwayBrightness(u8),
     SetNight(Night),
+    SetNoise(Noise),
+    /// adds an alarm or replaces that of the same slot
+    SetAlarm(Alarm),
+    RemoveAlarm(u8),
+    /// plays the sound of an alarm for a few seconds
+    ListenAlarm { sound: u8, volume: u8 },
     /// adds a rule or replaces that of the same program
     SetAppRule(AppRule),
     RemoveAppRule(String),
@@ -815,6 +926,7 @@ pub enum Command {
     RescanFolder,
     FolderOpen(PathBuf),
     FolderSend(PathBuf),
+
 
     // ---- screen
     /// open the portal dialog (forget the remembered source)

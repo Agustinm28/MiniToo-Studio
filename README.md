@@ -166,7 +166,7 @@ The app listens on `127.0.0.1:47800` (local only; the port is configurable).
 |---|---|---|
 | `POST /show` | `{"path": "…", "fit": "crop\|fit\|stretch"}` | open a file and send it |
 | `POST /notify` | `{"app", "summary", "body", "icon"}` | show a notification card |
-| `POST /live/<id>` | — | show a live mode: `clock`, `sysmon`, `nowplaying`, `pomodoro`, `claudestats`, `github`, `visualizer` |
+| `POST /live/<id>` | — | show a live mode: `clock`, `sysmon`, `nowplaying`, `pomodoro`, `stopwatch`, `countdown`, `scoreboard`, `claudestats`, `github`, `visualizer` |
 | `POST /mode/<claude\|idle>` | — | give the screen to Claude, or release it |
 | `POST /state/<working\|alerting\|chilling>` | — | fake a Claude session in that state |
 | `POST /sound/<working\|alerting\|chilling>[/<id>]` | — | play that status sound (or sound `id`) on the speaker |
