@@ -903,3 +903,17 @@ community.cat.creative = Creative
 community.cat.photo = Photos
 community.cat.gadget = Gadgets
 community.cat.season = Seasonal
+
+# ---------------------------------------------------------------- weather and atmosphere
+weather.title = Weather
+weather.subtitle = now and the next five days
+weather.no_city = choose a city
+atmosphere.title = Atmosphere
+atmosphere.subtitle = calm moving scenes
+atmosphere.rain = Rain
+atmosphere.fire = Fire
+atmosphere.stars = Stars
+atmosphere.snow = Snow
+atmosphere.aurora = Aurora
+atmosphere.sea = Sea
+modes.atmosphere.hint = The speaker repeats the scene by itself, also while the app is closed.

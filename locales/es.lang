@@ -869,3 +869,17 @@ community.cat.creative = Creativas
 community.cat.photo = Fotos
 community.cat.gadget = Aparatos
 community.cat.season = Temporada
+
+# ---------------------------------------------------------------- weather and atmosphere
+weather.title = Clima
+weather.subtitle = ahora y los próximos cinco días
+weather.no_city = elegir una ciudad
+atmosphere.title = Ambiente
+atmosphere.subtitle = escenas tranquilas en movimiento
+atmosphere.rain = Lluvia
+atmosphere.fire = Fuego
+atmosphere.stars = Estrellas
+atmosphere.snow = Nieve
+atmosphere.aurora = Aurora
+atmosphere.sea = Mar
+modes.atmosphere.hint = El parlante repite la escena solo, también con la app cerrada.

@@ -6,6 +6,7 @@ use crate::api::{SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command,
 use crate::live::{City, ClaudeStatsView, ClockView, GithubView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, tools};
 use crate::ui::Cx;
 use crate::ui::pixel::{self, PixStyle};
+use crate::ui::textures;
 use crate::ui::theme::{WHITE, pal};
 use crate::ui::widgets::{self as w, Field, Key, Spin};
 use egui::{Align, Id, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
@@ -32,6 +33,8 @@ const SCROLL_LANE: f32 = 12.0;
 pub fn icon_of(id: &str) -> &'static str {
     match id {
         "clock" | "stopwatch" | "countdown" => "clock",
+        "weather" => "sun",
+        "atmosphere" => "moon",
         "sysmon" => "sysmon",
         "nowplaying" => "music",
         "pomodoro" => "timer",
@@ -260,7 +263,11 @@ fn mode_card(ui: &mut Ui, cx: &mut Cx, m: &ModeInfo) {
         let draw_screen = |ui: &mut Ui, cx: &mut Cx| {
             let (rect, _) = ui.allocate_exact_size(vec2(if two_cols { fs.x } else { width }, fs.y), Sense::hover());
             let glass = w::paint_screen_frame(ui.painter(), pos2(rect.center().x - fs.x / 2.0, rect.top()), factor, on_device, false);
-            if let Some(f) = &m.frame {
+            let playing = match &m.view {
+                ModeView::Atmosphere(v) => textures::anim_frame(ui.ctx(), &v.anim).map(|(_, f)| f),
+                _ => None,
+            };
+            if let Some(f) = playing.or(m.frame.as_ref()) {
                 let tex = cx.tex.frame(ui.ctx(), &format!("mode/{}/big", m.id), f, glass);
                 w::paint_texture(ui.painter(), glass, tex, WHITE);
             }
@@ -950,6 +957,18 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
         ui.spacing_mut().item_spacing.y = 10.0;
         match (&view, selected) {
             (ModeView::Clock(v), _) => clock_settings(ui, cx, st, v),
+            (ModeView::Weather, _) => {
+                if let Some(ModeView::Clock(v)) = cx.snap.modes.iter().find(|m| m.id == "clock").map(|m| m.view.clone()) {
+                    city_settings(ui, cx, st, &v);
+                }
+            }
+            (ModeView::Atmosphere(v), _) => {
+                let keys = crate::live::atmosphere::SCENES.iter().enumerate().map(|(i, s)| Key::new(tr!(*s)).accent(i == v.scene).checked(i == v.scene)).collect();
+                if let Some(i) = w::flow_keys(ui, None, keys, 6.0) {
+                    send_mode(cx, "atmosphere", ModeCommand::AtmosphereScene(i));
+                }
+                w::hint_small(ui, tr!("modes.atmosphere.hint"), 11.0);
+            }
             (ModeView::NowPlaying(v), _) => player_settings(ui, cx, v),
             (ModeView::Pomodoro(v), _) => pomodoro_settings(ui, cx, v),
             (ModeView::Timer(v), id) => timer_settings(ui, cx, id, v),

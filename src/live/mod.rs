@@ -10,8 +10,10 @@
 //! Everything scheduled while running is dropped when the mode stops (the slot's epoch moves
 //! on), so a stopped mode never gets stale callbacks.
 
+pub mod atmosphere;
 pub mod claudestats;
 pub mod clock;
+pub mod forecast;
 pub mod github;
 pub mod nowplaying;
 pub mod pomodoro;
@@ -34,8 +36,8 @@ use std::time::Duration;
 pub type ModeMsg = Box<dyn Any + Send>;
 
 /// Order of modes in the UI list and their ids (§16.9).
-pub const MODE_IDS: [&str; 10] =
-    ["clock", "sysmon", "nowplaying", "pomodoro", "stopwatch", "countdown", "scoreboard", "claudestats", "github", "visualizer"];
+pub const MODE_IDS: [&str; 12] =
+    ["clock", "weather", "sysmon", "nowplaying", "atmosphere", "pomodoro", "stopwatch", "countdown", "scoreboard", "claudestats", "github", "visualizer"];
 
 /// What a mode delivers back to the controller loop.
 pub enum ModeEventKind {
@@ -344,10 +346,20 @@ pub struct ClaudeStatsView {
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
+pub struct AtmosphereView {
+    /// index into [`atmosphere::SCENES`]
+    pub scene: usize,
+    pub anim: crate::api::Anim,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
 pub enum ModeView {
     #[default]
     None,
     Clock(ClockView),
+    /// its city is the one of the clock
+    Weather,
+    Atmosphere(AtmosphereView),
     NowPlaying(NowPlayingView),
     Pomodoro(PomodoroView),
     Timer(TimerView),
@@ -387,6 +399,7 @@ pub enum ModeCommand {
     GithubToken(String),
     GithubClearToken,
     VisualizerStyle(i64),
+    AtmosphereScene(usize),
     ClaudeStatsStyle(i64),
     /// part, shown
     SysmonShow(String, bool),
@@ -424,8 +437,10 @@ impl ModeHost {
     pub fn new(services: Services) -> Self {
         let modes: Vec<Box<dyn LiveMode>> = vec![
             Box::new(clock::Clock::new()),
+            Box::<forecast::Forecast>::default(),
             Box::new(sysmon::SystemMonitor::new()),
             Box::new(nowplaying::NowPlaying::new()),
+            Box::<atmosphere::Atmosphere>::default(),
             Box::new(pomodoro::Pomodoro::new()),
             Box::new(tools::Timer::stopwatch()),
             Box::new(tools::Timer::countdown()),

@@ -912,3 +912,17 @@ community.cat.creative = Творческие
 community.cat.photo = Фото
 community.cat.gadget = Гаджеты
 community.cat.season = Сезонные
+
+# ---------------------------------------------------------------- weather and atmosphere
+weather.title = Погода
+weather.subtitle = сейчас и на пять дней вперёд
+weather.no_city = выберите город
+atmosphere.title = Атмосфера
+atmosphere.subtitle = спокойные живые сцены
+atmosphere.rain = Дождь
+atmosphere.fire = Огонь
+atmosphere.stars = Звёзды
+atmosphere.snow = Снег
+atmosphere.aurora = Сияние
+atmosphere.sea = Море
+modes.atmosphere.hint = Колонка повторяет сцену сама, даже когда приложение закрыто.
