@@ -400,6 +400,18 @@ mod tests {
         img.get_pixel(x, y).0
     }
 
+    /// Draws the icon of the Windows executable again, after a change of the retro one.
+    #[test]
+    #[ignore]
+    fn writes_the_icon_of_the_exe() {
+        use image::codecs::ico::{IcoEncoder, IcoFrame};
+        let frames: Vec<_> = [16, 32, 48, 64, 256]
+            .iter()
+            .map(|&s| IcoFrame::as_png(&icon_rgba(TrayIcon::Retro, Color::hex(0xd97757), s), s, s, image::ExtendedColorType::Rgba8).unwrap())
+            .collect();
+        IcoEncoder::new(std::fs::File::create("assets/minitoo-studio.ico").unwrap()).encode_images(&frames).unwrap();
+    }
+
     #[test]
     fn icon_layout() {
         let screen = Color::hex(0xd97757);
