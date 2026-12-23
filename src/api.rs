@@ -455,6 +455,7 @@ pub struct Snapshot {
     pub image: ImageState,
     pub community: Arc<crate::community::View>,
     pub watchfaces: Arc<crate::watchfaces::View>,
+    pub own_faces: Arc<crate::ownface::View>,
     pub screen: ScreenState,
     pub modes: Vec<ModeInfo>,
     pub rotation: RotationState,
@@ -938,6 +939,15 @@ pub enum Command {
     /// a work to the gallery and, with `true`, to the speaker
     CommunityGet(i64, bool),
     // ---- faces of Divoom's store
+    /// a new face of the user over the open picture, or over one of the gallery
+    OwnFaceNew(Option<String>),
+    OwnFaceEdit(u8),
+    /// name and look of the face on the editor
+    OwnFaceChange(String, crate::ownface::Design),
+    OwnFaceSave { send: bool },
+    OwnFaceCancel,
+    OwnFaceShow(u8),
+    OwnFaceRemove(u8),
     FacesSignIn { email: String, password: crate::watchfaces::Secret },
     FacesSignOut,
     /// the categories, and the faces of the first one

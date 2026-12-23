@@ -478,6 +478,12 @@ fn bottom(ui: &mut Ui, cx: &mut Cx, rect: Rect) {
     if key.show_at(ui, kr).clicked() {
         cx.send(Command::SendImage);
     }
+    let key = Key::new(tr!("ownface.use")).icon("clock").height(46.0).pad(16.0).enabled(has);
+    let size = key.size(ui);
+    let kr = Rect::from_min_size(pos2(kr.left() - 10.0 - size.x, kr.top()), size);
+    if w::tip(key.show_at(ui, kr), tr!("ownface.use_tip")).clicked() {
+        cx.send(Command::OwnFaceNew(None));
+    }
     ui.allocate_rect(rect, Sense::hover());
 }
 

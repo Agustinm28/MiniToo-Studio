@@ -101,7 +101,7 @@ nav.community_sub = obras de Divoom
 nav.design = Dibujar
 nav.design_sub = pixel art propio
 nav.faces = Faces
-nav.faces_sub = relojes de Divoom
+nav.faces_sub = relojes en el parlante
 nav.screen = Pantalla
 nav.screen_sub = duplicar un área
 nav.modes = Modos
@@ -877,7 +877,7 @@ community.cat.gadget = Aparatos
 community.cat.season = Temporada
 
 faces.title = Faces
-faces.subtitle = Relojes de la tienda de Divoom. Quedan en la memoria del parlante
+faces.subtitle = Relojes que quedan en la memoria del parlante: los tuyos y los de la tienda de Divoom
 faces.sign_in_hint = Para ver la tienda hace falta la cuenta de Divoom, la misma de la app del celular.
 faces.email = Email
 faces.password = Contraseña
@@ -898,6 +898,33 @@ faces.weather_ours = Clima de {city}: lo carga esta app cada hora. El parlante g
 faces.favorites = Favoritos
 faces.favorites_empty = Todavía no hay favoritos: pasá el mouse sobre un face y tocá la estrella
 faces.tip = clic para mostrar en el parlante; la primera vez tarda unos segundos
+
+# ---------------------------------------------------------------- the user's own faces
+ownface.title = Mis faces
+ownface.store = Tienda de Divoom
+ownface.new = Nueva
+ownface.hint = Una imagen o un GIF tuyo con la hora encima. Funciona con la PC apagada.
+ownface.full = El parlante guarda {n} faces propias: borrá una para hacer otra.
+ownface.lost = Se perdió la imagen de fondo de esta face
+ownface.unnamed = Mi face
+ownface.edit = Editar
+ownface.remove = Borrar
+ownface.pick = Elegí el fondo en tu galería.
+ownface.other = Abrir otra imagen
+ownface.name = Nombre
+ownface.color = Otro color
+ownface.outline = Borde oscuro, para que se lea sobre cualquier fondo
+ownface.save = Guardar
+ownface.cancel = Volver
+ownface.memory = Se escribe en la memoria del parlante solo al enviar.
+ownface.use = Usar como face
+ownface.use_tip = pone la hora y la fecha encima, tal como está recortada
+ownface.layout.center = Centro
+ownface.layout.corner = Esquina
+ownface.layout.top = Arriba
+ownface.layout.time = Solo la hora
+ownface.font.wide = Ancha
+ownface.font.narrow = Angosta
 
 # ---------------------------------------------------------------- weather and atmosphere
 weather.title = Clima

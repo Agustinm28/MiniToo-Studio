@@ -689,7 +689,7 @@ mod tests {
         let cfg = WorkerConfig { address: "00:00:00:00:00:01".into(), channel: 1, chunk_delay_ms: 0, keepalive: 0 };
         let w = DeviceWorker::with_opener(cfg, Arc::new(move |e| ev.lock().push(e)), opener);
         let digits = protocol::ClockPicture { field: 60, x: 0, y: 0, w: 8, h: 8, values: vec![Frame::black(); 10] };
-        let clock = protocol::SpeakerClock { background: vec![Frame::black()], pictures: vec![digits] }.encode(0);
+        let clock = protocol::SpeakerClock { id: protocol::OWN_CLOCK_ID, background: vec![Frame::black()], speed: 1000, pictures: vec![digits] }.encode(0);
         let (name, files) = (clock.name.clone(), clock.files.len());
         w.set_want_connected(true);
         w.save_clock(clock);

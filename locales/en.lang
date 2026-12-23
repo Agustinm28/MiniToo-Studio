@@ -114,7 +114,7 @@ nav.community_sub = works from Divoom
 nav.design = Draw
 nav.design_sub = your own pixel art
 nav.faces = Faces
-nav.faces_sub = clocks by Divoom
+nav.faces_sub = clocks on the speaker
 nav.screen = Screen
 nav.screen_sub = mirror an area
 nav.modes = Modes
@@ -911,7 +911,7 @@ community.cat.gadget = Gadgets
 community.cat.season = Seasonal
 
 faces.title = Faces
-faces.subtitle = Clocks of Divoom's store. They stay in the speaker's memory
+faces.subtitle = Clocks that stay in the speaker's memory: yours and those of Divoom's store
 faces.sign_in_hint = The store needs a Divoom account, the one of the phone app.
 faces.email = Email
 faces.password = Password
@@ -932,6 +932,33 @@ faces.weather_ours = Weather of {city}: this app loads it every hour. The speake
 faces.favorites = Favorites
 faces.favorites_empty = No favorites yet: point at a face and press the star
 faces.tip = click to show on the speaker; the first time takes a few seconds
+
+# ---------------------------------------------------------------- the user's own faces
+ownface.title = My faces
+ownface.store = Divoom's store
+ownface.new = New
+ownface.hint = A picture or GIF of yours with the time over it. Works with the computer off.
+ownface.full = The speaker keeps {n} faces of yours: remove one to make another.
+ownface.lost = The background of this face is lost
+ownface.unnamed = My face
+ownface.edit = Edit
+ownface.remove = Remove
+ownface.pick = Choose the background in your gallery.
+ownface.other = Open another picture
+ownface.name = Name
+ownface.color = Another color
+ownface.outline = Dark edge, readable on any background
+ownface.save = Save
+ownface.cancel = Back
+ownface.memory = Written to the speaker's memory only when sent.
+ownface.use = Use as a face
+ownface.use_tip = puts the time and the date over it, cropped as it is
+ownface.layout.center = Center
+ownface.layout.corner = Corner
+ownface.layout.top = Top
+ownface.layout.time = Only the time
+ownface.font.wide = Wide
+ownface.font.narrow = Narrow
 
 # ---------------------------------------------------------------- weather and atmosphere
 weather.title = Weather

@@ -281,7 +281,8 @@ impl Clock {
         for line in &lines {
             pictures.extend(line.pictures(&still));
         }
-        SpeakerClock { background: shortest_period((0..60).map(|s| still(s).to_frame()).collect()), pictures }
+        let background = shortest_period((0..60).map(|s| still(s).to_frame()).collect());
+        SpeakerClock { id: crate::protocol::OWN_CLOCK_ID, background, speed: 1000, pictures }
     }
 
     // ------------------------------------------------------------------ faces
@@ -848,6 +849,103 @@ struct Line {
     font: FontSpec,
     color: Color,
     glow: bool,
+    /// a dark edge of one pixel, for any background
+    outline: bool,
+}
+
+/// The lines of a face made by the user, crisp: only black pixels let the background through.
+fn face_lines(d: &crate::ownface::Design, now: &NaiveDateTime) -> Vec<Line> {
+    use crate::ownface::Layout;
+    let twelve = crate::i18n::twelve_hours();
+    let hours = if twelve { "%-I:%M" } else { "%H:%M" };
+    let mut date = tr("date.short").to_string();
+    if twelve {
+        date = tr!("clock.pixel.date_ampm", ampm = "%p", date = date);
+    }
+    // black itself would be a hole
+    let color = Color::hex(if d.color == 0 { 0x080808 } else { d.color });
+    let line = |pattern: &str, px: f32, y: f32, left: bool| {
+        // small and narrow, an «m» is a blot
+        let font = FontSpec { px, bold: true, mono: d.mono && px > 20.0, aa: false };
+        let mut l = Line::new(now, pattern, r(8.0, y, 144.0, (font.height().ceil() + 2.0).min(64.0)), font, color, false, false);
+        l.outline = d.outline;
+        let extra = if d.outline { 2.0 } else { 0.0 };
+        let shift = if left { l.parts[0].1 - 6.0 } else { (extra * l.parts.len() as f32 / 2.0).round() };
+        for (i, (_, x, w)) in l.parts.iter_mut().enumerate() {
+            *x += extra * i as f32 - shift;
+            *w += extra;
+        }
+        l
+    };
+    match d.layout {
+        Layout::Center => vec![line(hours, 46.0, 24.0, false), line(&date, 14.0, 82.0, false)],
+        Layout::Corner => vec![line(hours, 30.0, 72.0, true), line(&date, 12.0, 106.0, true)],
+        Layout::Top => vec![line(hours, 34.0, 2.0, false), line(&date, 12.0, 42.0, false)],
+        Layout::TimeOnly if twelve => vec![line(hours, 50.0, 28.0, false), line("%p", 14.0, 92.0, false)],
+        Layout::TimeOnly => vec![line(hours, 50.0, 34.0, false)],
+    }
+}
+
+/// A face of the user for the speaker's memory; its place there is for the caller to set.
+pub fn face_clock(d: &crate::ownface::Design, frames: &[Frame], speed: u32) -> SpeakerClock {
+    let lines = face_lines(d, &Local::now().naive_local());
+    let background = frames
+        .iter()
+        .map(|f| {
+            let mut c = Canvas::from_frame(f);
+            lines.iter().for_each(|l| l.fixed(&mut c, 1));
+            c.to_frame()
+        })
+        .collect();
+    let empty = |_| {
+        let mut c = Canvas::device();
+        c.fill(Color::BLACK);
+        c
+    };
+    SpeakerClock { id: 0, background, speed, pictures: lines.iter().flat_map(|l| l.pictures(&empty)).collect() }
+}
+
+/// What the speaker will show at `now`.
+pub fn face_frames(d: &crate::ownface::Design, frames: &[Frame], now: &NaiveDateTime) -> Vec<Frame> {
+    let lines = face_lines(d, now);
+    let mut top = Canvas::device();
+    top.fill(Color::BLACK);
+    let clear = top.to_frame();
+    for l in &lines {
+        l.fixed(&mut top, 1);
+        for p in l.pictures(&|_| Canvas::from_frame(&clear)) {
+            let v = &p.values[field_value(p.field, now)];
+            for (y, x) in (p.y..p.y + p.h).flat_map(|y| (p.x..p.x + p.w).map(move |x| (y, x))) {
+                let [r, g, b] = v.pixel(x, y);
+                if [r, g, b] != [0; 3] {
+                    top.set_pixel(x as i32, y as i32, Color::rgb(r, g, b));
+                }
+            }
+        }
+    }
+    let top = top.to_frame();
+    frames
+        .iter()
+        .map(|f| Frame::from_rgb(f.rgb().chunks_exact(3).zip(top.rgb().chunks_exact(3)).flat_map(|(f, t)| if t == [0; 3] { [f[0], f[1], f[2]] } else { [t[0], t[1], t[2]] }).collect()))
+        .collect()
+}
+
+/// Which picture of a field the speaker takes.
+fn field_value(f: u8, t: &NaiveDateTime) -> usize {
+    use chrono::Datelike;
+    let hour = if crate::i18n::twelve_hours() { t.hour12().1 } else { t.hour() };
+    (match f {
+        field::HOUR_TENS => hour / 10,
+        field::HOUR_UNITS => hour % 10,
+        field::MINUTE_TENS => t.minute() / 10,
+        field::MINUTE_UNITS => t.minute() % 10,
+        field::DAY_TENS => t.day() / 10,
+        field::DAY_UNITS => t.day() % 10,
+        field::AM_PM => t.hour() / 12,
+        field::MONTH => t.month0(),
+        field::WEEKDAY => t.weekday().num_days_from_sunday(),
+        _ => 0,
+    }) as usize
 }
 
 impl Line {
@@ -896,12 +994,18 @@ impl Line {
             parts.push((t, x, w));
             x += w;
         }
-        Line { parts, rect, font, color, glow }
+        Line { parts, rect, font, color, glow, outline: false }
     }
 
     fn draw(&self, c: &mut Canvas, text: &str, x: f32) {
         let rect = r(x, self.rect.y, Canvas::text_width(text, self.font).ceil(), self.rect.h);
-        if self.glow {
+        if self.outline {
+            let rect = r(rect.x + 1.0, rect.y, rect.w, rect.h);
+            for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+                c.text(r(rect.x + dx, rect.y + dy, rect.w, rect.h), Align::CENTER, text, self.font, Color::hex(0x101010));
+            }
+            c.text(rect, Align::CENTER, text, self.font, self.color);
+        } else if self.glow {
             glow_text(c, rect, text, self.font, self.color);
         } else {
             c.text(rect, Align::CENTER, text, self.font, self.color);
@@ -932,7 +1036,7 @@ impl Line {
                     .map(|t| {
                         let mut c = still(0);
                         // short names stay next to the rest of the line
-                        let free = if i == last && i > 0 { 0.0 } else { (w - Canvas::text_width(t, self.font).ceil()).max(0.0) };
+                        let free = if i == last && i > 0 { 0.0 } else { (w - Canvas::text_width(t, self.font).ceil() - if self.outline { 2.0 } else { 0.0 }).max(0.0) };
                         self.draw(&mut c, t, x + free);
                         c.to_frame()
                     })
@@ -1056,6 +1160,29 @@ mod tests {
 
     fn at(h: u32, m: u32, s: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 10, 9).unwrap().and_hms_opt(h, m, s).unwrap()
+    }
+
+    #[test]
+    fn faces_of_the_user() {
+        use crate::ownface::{Design, Layout};
+        let bg: Vec<Frame> = [Frame::solid(200, 40, 40), Frame::solid(40, 80, 200)].into();
+        for layout in Layout::ALL {
+            for (mono, outline) in [(false, true), (true, false)] {
+                let d = Design { layout, mono, outline, ..Default::default() };
+                let own = face_clock(&d, &bg, 100);
+                assert_eq!((own.background.len(), own.speed), (2, 100));
+                for p in &own.pictures {
+                    assert!(p.w <= 64 && p.h <= 64 && p.x + p.w <= WIDTH as usize && p.y + p.h <= HEIGHT as usize, "{layout:?}: {} {},{} {}x{}", p.field, p.x, p.y, p.w, p.h);
+                    assert_eq!(p.values[p.values.len() - 1].pixel(p.x, p.y), [0; 3], "the background shows in the corner");
+                }
+                let f = &face_frames(&d, &bg, &at(23, 48, 0))[1];
+                assert_eq!(f.pixel(0, 127), [40, 80, 200]);
+                assert!((0..128).any(|y| (0..160).any(|x| f.pixel(x, y) == [255; 3])));
+                if let Ok(dir) = std::env::var("CLOCK_PNG") {
+                    std::fs::write(format!("{dir}/face{layout:?}{mono}.png"), f.png()).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

@@ -209,6 +209,17 @@ pub fn encode_media(frames: &[Frame], speed_ms: u32, level: i32, depth: ColorDep
     result
 }
 
+/// The first `max` frames of what [`encode_media`] makes, and their speed.
+pub fn decode_media(b: &[u8], max: usize) -> Option<(Vec<Frame>, u32)> {
+    use std::io::Read;
+    let &[0x25, count, d1, d0, _, _, _, _, _, _, ref z @ ..] = b else { return None };
+    let size = WIDTH * HEIGHT * 3;
+    let mut raw = Vec::new();
+    zstd::stream::read::Decoder::new(z).ok()?.take((size * max.min(count as usize)) as u64).read_to_end(&mut raw).ok()?;
+    let frames: Vec<Frame> = raw.chunks_exact(size).map(|f| Frame::from_rgb(f.to_vec())).collect();
+    (!frames.is_empty()).then_some((frames, u16::from_be_bytes([d1, d0]) as u32))
+}
+
 /// `start: 00 | total LE32`, then `chunk: 01 | total LE32 | seq LE16 | ≤256 bytes`.
 pub fn media_packets(payload: &[u8]) -> Vec<Vec<u8>> {
     let total = (payload.len() as u32).to_le_bytes();
@@ -233,13 +244,16 @@ pub const OWN_CLOCK_ID: u32 = 9001;
 /// A clock the speaker draws by itself: a background and pictures it picks by its own time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerClock {
-    /// one second each
+    /// where it lives in the speaker's memory
+    pub id: u32,
     pub background: Vec<Frame>,
+    /// of each picture of the background, ms
+    pub speed: u32,
     pub pictures: Vec<ClockPicture>,
 }
 
 /// One changing place of a [`SpeakerClock`], at most 64×64: what the whole screen looks like for
-/// every value of `field`; only the rectangle is sent.
+/// every value of `field`; only the rectangle is sent. The background shows through black.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClockPicture {
     pub field: u8,
@@ -327,7 +341,7 @@ pub struct ClockFiles {
 impl SpeakerClock {
     pub fn encode(&self, unix_time: i64) -> ClockFiles {
         // the same colours as in the pictures, or their rectangles would show
-        let mut files = vec![encode_media(&self.background, 1000, 15, ColorDepth::Rgb565).payload];
+        let mut files = vec![encode_media(&self.background, self.speed, 15, ColorDepth::Rgb565).payload];
         files.extend(self.pictures.iter().map(|p| p.encode()));
         let files: Vec<(String, Vec<u8>)> = files.into_iter().enumerate().map(|(i, f)| (format!("minitoo-{:016x}-{i}", fnv(&f)), f)).collect();
         let items: Vec<String> = self
@@ -341,7 +355,7 @@ impl SpeakerClock {
             .collect();
         let name = format!("{:016x}", fnv(format!("{}{items:?}", files[0].0).as_bytes()));
         let config = serde_json::json!({
-            "Command": "Device/GetClockInfo", "IsAppCommand": 1, "ClockId": OWN_CLOCK_ID, "EffectClockId": 801,
+            "Command": "Device/GetClockInfo", "IsAppCommand": 1, "ClockId": self.id, "EffectClockId": 801,
             "DeviceEffect": 0, "DeviceType": 5, "ClockType": 2, "UpdateTime": unix_time, "NameCn": "MiniToo Studio",
             "NameEn": "MiniToo Studio", "DeviceImageUrl": files[0].0, "AppList": [], "ItemList": items,
         });
@@ -421,6 +435,16 @@ pub const NOTIFY_APPS: [(&str, u8); 12] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_is_read_back() {
+        let frames = [Frame::solid(248, 0, 0), Frame::solid(0, 0, 248)];
+        let b = encode_media(&frames, 120, 9, ColorDepth::Rgb565).payload;
+        let (back, speed) = decode_media(&b, 9).unwrap();
+        assert_eq!((back.len(), speed, back[1].pixel(5, 5)[0] < 9), (2, 120, true));
+        assert_eq!(decode_media(&b, 1).unwrap().0.len(), 1);
+        assert!(decode_media(&b[..12], 9).is_none() && decode_media(&[], 9).is_none());
+    }
 
     #[test]
     fn clock_picture_has_a_byte_per_pixel() {

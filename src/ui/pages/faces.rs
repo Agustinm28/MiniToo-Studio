@@ -1,11 +1,13 @@
-//! Faces: the clocks of Divoom's store, written to the speaker's memory.
+//! Faces: the user's own and the clocks of Divoom's store, written to the speaker's memory.
 
 use super::area;
 use crate::api::Command;
 use crate::community::Art;
 use crate::ui::Cx;
-use crate::ui::theme::{WHITE, pal};
+use crate::ui::theme::{WHITE, hex, pal};
 use crate::ui::widgets::{self as w, Field, Key};
+use crate::ownface::{self, Layout, Mine};
+use crate::ui::textures;
 use crate::watchfaces::{FAVORITES, Secret};
 use egui::{Rect, Sense, Ui, pos2, vec2};
 
@@ -15,6 +17,10 @@ pub struct State {
     password: String,
     /// asked for the store once
     started: bool,
+    /// the user's own faces, not the store; without an account they come first
+    mine: Option<bool>,
+    /// choosing the background of a new face
+    picking: bool,
 }
 
 const FACTOR: f32 = 0.75;
@@ -40,6 +46,44 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
                 cx.send(Command::FacesSignOut);
             }
         });
+        let own = &snap.own_faces;
+        if own.draft.is_some() {
+            st.mine = Some(true);
+            st.picking = false;
+        }
+        let mine = st.mine.unwrap_or(!view.signed_in);
+        let class = view.store.query.category;
+        let store = view.signed_in && view.speaker && !view.classes.is_empty();
+        let mut keys = vec![Key::new(tr!("ownface.title")).icon("pencil").flat().checked(mine)];
+        if store {
+            keys.push(Key::new(tr!("faces.favorites")).icon("star").flat().checked(!mine && class == FAVORITES));
+            keys.extend(view.classes.iter().map(|c| Key::new(&c.name).flat().checked(!mine && c.id == class as i64)));
+        } else {
+            keys.push(Key::new(tr!("ownface.store")).flat().checked(!mine));
+        }
+        if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
+            st.mine = Some(i == 0);
+            st.picking = false;
+            if own.draft.is_some() {
+                cx.send(Command::OwnFaceCancel);
+            }
+            if store && i > 0 {
+                cx.send(Command::FacesClass(i.checked_sub(2).map_or(FAVORITES as i64, |i| view.classes[i].id)));
+            }
+        }
+        if mine {
+            if let Some(e) = &view.store.error {
+                w::text(ui, e, w::font(13.0), p.danger);
+            }
+            if own.draft.is_some() {
+                editor(ui, cx);
+            } else if st.picking {
+                picker(ui, cx, st);
+            } else {
+                my_faces(ui, cx, st);
+            }
+            return;
+        }
         if !view.signed_in {
             sign_in(ui, cx, st);
         } else if !view.speaker {
@@ -62,12 +106,6 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
         }
         if !view.signed_in || view.classes.is_empty() {
             return;
-        }
-        let class = view.store.query.category;
-        let mut keys = vec![Key::new(tr!("faces.favorites")).icon("star").flat().checked(class == FAVORITES)];
-        keys.extend(view.classes.iter().map(|c| Key::new(&c.name).flat().checked(c.id == class as i64)));
-        if let Some(i) = w::flow_keys(ui, None, keys, 4.0) {
-            cx.send(Command::FacesClass(i.checked_sub(1).map_or(FAVORITES as i64, |i| view.classes[i].id)));
         }
         if let Some(note) = view.classes.iter().find(|c| c.id == class as i64).and_then(|c| c.note.as_deref()) {
             let ours = view.city.as_ref().map(|city| tr!("faces.weather_ours", city = city));
@@ -94,6 +132,158 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             }
         });
     });
+}
+
+/// A grid of screens; `draw` gets the place of each.
+fn grid(ui: &mut Ui, id: &str, count: usize, mut draw: impl FnMut(&mut Ui, usize, Rect)) {
+    let (_, size) = w::screen_size(FACTOR);
+    let list = ui.available_rect_before_wrap();
+    let cols = ((list.width() / (size.x + 16.0)).floor() as usize).max(1);
+    let cell = vec2((list.width() / cols as f32).floor(), size.y + 34.0);
+    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+        let (all, _) = ui.allocate_exact_size(vec2(list.width(), count.div_ceil(cols) as f32 * cell.y), Sense::hover());
+        for n in 0..count {
+            let r = Rect::from_min_size(all.min + vec2((n % cols) as f32 * cell.x, (n / cols) as f32 * cell.y), cell);
+            if ui.is_rect_visible(r) {
+                draw(ui, n, r);
+            }
+        }
+    });
+}
+
+/// A screen with a name under it: the response, the glass and whether the pointer is over.
+fn screen_cell(ui: &mut Ui, cx: &mut Cx, id: &str, name: &str, thumb: Option<&crate::frame::Frame>, lit: bool, cell: Rect) -> (egui::Response, Rect, bool) {
+    let p = pal();
+    let (_, size) = w::screen_size(FACTOR);
+    let min = pos2((cell.center().x - size.x / 2.0).round(), cell.top() + 4.0);
+    let hit = Rect::from_min_size(min, vec2(size.x, size.y + 22.0));
+    let resp = ui.interact(hit, ui.id().with(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter().clone();
+    let glass = w::paint_screen_frame(&painter, min, FACTOR, lit, false);
+    if let Some(f) = thumb {
+        let tex = cx.tex.frame(ui.ctx(), id, f, glass);
+        w::paint_texture(&painter, glass, tex, WHITE);
+    }
+    let g = w::galley_elided(ui, name, w::font(11.0), p.text, size.x);
+    painter.galley(pos2(cell.center().x - g.size().x / 2.0, min.y + size.y + 5.0), g, p.text);
+    (resp, glass, ui.rect_contains_pointer(hit))
+}
+
+fn my_faces(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let mine = &cx.snap.own_faces.mine;
+    let full = mine.len() >= ownface::SLOTS as usize;
+    w::row(ui, 34.0, 10.0, |ui| {
+        if Key::new(tr!("ownface.new")).icon("plus").accent(true).enabled(!full).show(ui).clicked() {
+            st.picking = true;
+            cx.send(Command::GalleryFilter(crate::api::GalleryFilter::All));
+        }
+        w::hint(ui, &if full { tr!("ownface.full", n = ownface::SLOTS) } else { tr!("ownface.hint").to_string() });
+    });
+    grid(ui, "own-faces", mine.len(), |ui, n, r| own_cell(ui, cx, &mine[n], r));
+}
+
+fn own_cell(ui: &mut Ui, cx: &mut Cx, m: &Mine, cell: Rect) {
+    let view = &cx.snap.watchfaces;
+    let id = Some(ownface::id(m.slot));
+    let (resp, glass, over) = screen_cell(ui, cx, &format!("own{}", m.slot), &m.name, m.thumb.as_ref(), view.shown == id, cell);
+    if view.store.busy == id {
+        w::child(ui, Rect::from_center_size(glass.center(), vec2(24.0, 24.0)), |ui| w::busy(ui));
+    } else if over {
+        let r = Rect::from_min_size(glass.min + vec2(3.0, 3.0), vec2(22.0, 22.0));
+        if w::mini_key(ui, r, "pencil", false, tr!("ownface.edit")).clicked() {
+            return cx.send(Command::OwnFaceEdit(m.slot));
+        }
+        let r = Rect::from_min_size(pos2(glass.right() - 25.0, glass.top() + 3.0), vec2(22.0, 22.0));
+        if w::mini_key(ui, r, "trash", false, tr!("ownface.remove")).clicked() {
+            return cx.send(Command::OwnFaceRemove(m.slot));
+        }
+    }
+    if resp.clicked() {
+        cx.send(Command::OwnFaceShow(m.slot));
+    }
+    w::tip(resp, &format!("{}\n{}", m.name, tr!("faces.tip")));
+}
+
+fn picker(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
+    let items = &cx.snap.image.gallery;
+    w::row(ui, 34.0, 10.0, |ui| {
+        if Key::new(tr!("ownface.cancel")).icon("prev").show(ui).clicked() {
+            st.picking = false;
+        }
+        if Key::new(tr!("ownface.other")).icon("image").show(ui).clicked() {
+            st.picking = false;
+            cx.send(Command::SetPage(0));
+        }
+        w::hint(ui, tr!("ownface.pick"));
+    });
+    grid(ui, "own-pick", items.len(), |ui, n, r| {
+        let i = &items[n];
+        if screen_cell(ui, cx, &format!("g/{}", i.id), &i.name, i.thumb.as_ref(), false, r).0.clicked() {
+            cx.send(Command::OwnFaceNew(Some(i.id.clone())));
+        }
+    });
+}
+
+fn editor(ui: &mut Ui, cx: &mut Cx) {
+    let p = pal();
+    let own = &cx.snap.own_faces;
+    let Some(d) = &own.draft else { return };
+    let (mut name, mut design) = (d.name.clone(), d.design);
+    let all = ui.available_rect_before_wrap();
+    let factor = if all.width() < 720.0 { 1.25 } else { 2.0 };
+    let (_, size) = w::screen_size(factor);
+    let glass = w::paint_screen_frame(ui.painter(), all.min, factor, false, false);
+    if let Some((i, f)) = textures::anim_frame(ui.ctx(), &d.preview) {
+        let tex = cx.tex.frame(ui.ctx(), &format!("own-preview/{i}"), f, glass);
+        w::paint_texture(ui.painter(), glass, tex, WHITE);
+    }
+    area(ui, Rect::from_min_max(pos2(all.left() + size.x + 24.0, all.top()), all.max), |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
+        w::text_field(ui, &mut name, Field { hint: tr!("ownface.name"), width: 240.0, ..Default::default() });
+        let keys = Layout::ALL.map(|l| Key::new(l.title()).flat().checked(l == design.layout));
+        if let Some(i) = w::flow_keys(ui, None, keys.into(), 4.0) {
+            design.layout = Layout::ALL[i];
+        }
+        w::row(ui, 28.0, 6.0, |ui| {
+            for c in ownface::COLORS {
+                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                ui.painter().rect_filled(r, 5.0, hex(c));
+                if c == design.color {
+                    ui.painter().rect_stroke(r.expand(2.0), 6.0, egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
+                }
+                if resp.clicked() {
+                    design.color = c;
+                }
+            }
+            let [_, r, g, b] = design.color.to_be_bytes();
+            let mut rgb = [r, g, b];
+            if w::tip(ui.color_edit_button_srgb(&mut rgb), tr!("ownface.color")).changed() {
+                design.color = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+            }
+        });
+        if let Some(i) = w::tabs(ui, &[(tr!("ownface.font.wide"), None), (tr!("ownface.font.narrow"), None)], design.mono as usize) {
+            design.mono = i == 1;
+        }
+        if w::checkbox(ui, design.outline, tr!("ownface.outline"), true).clicked() {
+            design.outline = !design.outline;
+        }
+        ui.add_space(6.0);
+        w::row(ui, 40.0, 8.0, |ui| {
+            if Key::new(tr!("image.send")).icon("send").accent(true).enabled(!own.saving).show(ui).clicked() {
+                cx.send(Command::OwnFaceSave { send: true });
+            }
+            if Key::new(tr!("ownface.save")).enabled(!own.saving).show(ui).clicked() {
+                cx.send(Command::OwnFaceSave { send: false });
+            }
+            if Key::new(tr!("ownface.cancel")).flat().enabled(!own.saving).show(ui).clicked() {
+                cx.send(Command::OwnFaceCancel);
+            }
+        });
+        w::hint(ui, tr!("ownface.memory"));
+    });
+    if name != d.name || design != d.design {
+        cx.send(Command::OwnFaceChange(name, design));
+    }
 }
 
 fn badge(ui: &mut Ui, text: &str) {

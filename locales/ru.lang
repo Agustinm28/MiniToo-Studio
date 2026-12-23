@@ -108,7 +108,7 @@ nav.community_sub = работы Divoom
 nav.design = Рисование
 nav.design_sub = свой пиксель-арт
 nav.faces = Циферблаты
-nav.faces_sub = часы от Divoom
+nav.faces_sub = часы в колонке
 nav.screen = Экран
 nav.screen_sub = трансляция области
 nav.modes = Режимы
@@ -920,7 +920,7 @@ community.cat.gadget = Гаджеты
 community.cat.season = Сезонные
 
 faces.title = Циферблаты
-faces.subtitle = Часы из магазина Divoom. Остаются в памяти колонки
+faces.subtitle = Часы, которые остаются в памяти колонки: свои и из магазина Divoom
 faces.sign_in_hint = Для магазина нужна учётная запись Divoom — та же, что в приложении на телефоне.
 faces.email = Эл. почта
 faces.password = Пароль
@@ -941,6 +941,33 @@ faces.weather_ours = Погода: {city}. Приложение обновляе
 faces.favorites = Избранное
 faces.favorites_empty = Пока пусто: наведите на циферблат и нажмите звёздочку
 faces.tip = щелчок — показать на колонке; первый раз занимает несколько секунд
+
+# ---------------------------------------------------------------- the user's own faces
+ownface.title = Мои циферблаты
+ownface.store = Магазин Divoom
+ownface.new = Новый
+ownface.hint = Ваша картинка или GIF со временем поверх. Работает и при выключенном компьютере.
+ownface.full = В колонке помещается своих циферблатов: {n}. Удалите один, чтобы сделать другой.
+ownface.lost = Фон этого циферблата потерян
+ownface.unnamed = Мой циферблат
+ownface.edit = Изменить
+ownface.remove = Удалить
+ownface.pick = Выберите фон в галерее.
+ownface.other = Открыть другую картинку
+ownface.name = Название
+ownface.color = Другой цвет
+ownface.outline = Тёмный контур, чтобы читалось на любом фоне
+ownface.save = Сохранить
+ownface.cancel = Назад
+ownface.memory = Записывается в память колонки только при отправке.
+ownface.use = Сделать циферблатом
+ownface.use_tip = время и дата поверх картинки, обрезанной как сейчас
+ownface.layout.center = По центру
+ownface.layout.corner = В углу
+ownface.layout.top = Сверху
+ownface.layout.time = Только время
+ownface.font.wide = Широкий
+ownface.font.narrow = Узкий
 
 # ---------------------------------------------------------------- weather and atmosphere
 weather.title = Погода

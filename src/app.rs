@@ -5,6 +5,7 @@
 
 use crate::api::*;
 use crate::community;
+use crate::ownface;
 use crate::watchfaces;
 use crate::claude::{self, ClaudeMonitor, ClaudeState};
 use crate::faces;
@@ -110,6 +111,8 @@ impl SoundRoute {
 pub enum AfterLoad {
     Nothing,
     Send(Option<Fit>),
+    /// the background of a new face
+    Face,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,6 +151,8 @@ pub enum Msg {
     /// the number of the listing it belongs to
     Community(u64, community::Event),
     Watchfaces(u64, watchfaces::Event),
+    /// the background is on the disk; send the face to the speaker?
+    OwnFaceSaved(ownface::Saved, bool, Result<(), String>),
     SpeakerWeather(Result<crate::live::clock::SpeakerWeather, String>),
     ImageLoaded { req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, then: AfterLoad },
     Rendered { req: u64, key: RenderKey, frames: Vec<Frame>, speed: u32, send: bool },
@@ -310,6 +315,12 @@ pub struct Controller {
     watchface: Option<(i64, String, Option<Frame>)>,
     /// the speaker already got the files of this face
     watchface_tried: bool,
+    own_faces: Vec<ownface::Saved>,
+    own_faces_view: Arc<ownface::View>,
+    /// [`ownface::Saved::key`] of what is being written to the speaker
+    own_face_key: String,
+    /// the picture being rendered is for a face, not for the speaker
+    image_for_face: bool,
     /// downloads of the current listing
     community_task: Option<tokio::task::JoinHandle<()>>,
     gallery: Gallery,
@@ -599,6 +610,10 @@ impl Controller {
             speaker_id: None,
             watchface: None,
             watchface_tried: false,
+            own_faces_view: Arc::default(),
+            own_faces: serde_json::from_str(&settings.string("faces/own", "")).unwrap_or_default(),
+            own_face_key: String::new(),
+            image_for_face: false,
             community_task: None,
             gallery,
             gallery_view: Arc::new(Vec::new()),
@@ -726,6 +741,7 @@ impl Controller {
     // ------------------------------------------------------------------ startup (§14.3)
 
     async fn startup(&mut self) {
+        self.own_faces_load();
         // device link
         self.worker.start();
         // HTTP
@@ -957,6 +973,7 @@ impl Controller {
                 }
             }
             Msg::Community(serial, ev) => self.community_event(serial, ev),
+            Msg::OwnFaceSaved(s, send, r) => self.own_face_saved(s, send, r),
             Msg::Watchfaces(serial, ev) => self.watchfaces_event(serial, ev),
             Msg::SpeakerWeather(r) => {
                 let again = match r {
@@ -2664,6 +2681,7 @@ impl Controller {
                 }
                 self.send_image();
             }
+            AfterLoad::Face => self.image_as_face(),
         }
     }
 
@@ -2735,11 +2753,21 @@ impl Controller {
         if self.image.is_none() {
             return;
         }
+        self.image_for_face = false;
+        self.render_pending(true);
+    }
+
+    fn image_as_face(&mut self) {
+        self.image_for_face = true;
         self.render_pending(true);
     }
 
     fn do_send(&mut self, frames: Vec<Frame>, speed: u32) {
         let Some(doc) = &self.image else { return };
+        if std::mem::take(&mut self.image_for_face) {
+            let name = std::path::Path::new(&doc.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            return self.own_face_draft(ownface::Draft { slot: None, name, design: Default::default(), frames, speed, preview: Anim::default() });
+        }
         let (name, path, anim) = (doc.name.clone(), doc.path.clone(), doc.anim.clone());
         self.set_streaming(false);
         self.interrupted = false;
@@ -2969,6 +2997,107 @@ impl Controller {
         }
     }
 
+    fn own_faces_changed(&mut self) {
+        match serde_json::to_string(&self.own_faces) {
+            Ok(t) => self.settings.set_string("faces/own", &t),
+            Err(e) => self.add_log(e.to_string()),
+        }
+        self.own_faces_load();
+    }
+
+    fn own_faces_load(&mut self) {
+        let mine = self.own_faces.iter().map(|s| ownface::Mine { slot: s.slot, name: s.name.clone(), thumb: ownface::thumb(s) }).collect();
+        Arc::make_mut(&mut self.own_faces_view).mine = mine;
+    }
+
+    /// Opens the editor of faces.
+    fn own_face_draft(&mut self, mut d: ownface::Draft) {
+        self.page = crate::ui::FACES_PAGE;
+        self.settings.set_int("ui/page", self.page as i64);
+        Arc::make_mut(&mut self.watchfaces).store.error = None;
+        let frames = crate::live::clock::face_frames(&d.design, &d.frames, &Local::now().naive_local());
+        d.preview = Anim { frames: Arc::new(frames), speed: d.speed, revision: d.preview.revision + 1 };
+        Arc::make_mut(&mut self.own_faces_view).draft = Some(d);
+    }
+
+    fn own_face_save(&mut self, send: bool) {
+        if self.own_faces_view.saving {
+            return;
+        }
+        let Some(d) = self.own_faces_view.draft.clone() else { return };
+        let old = self.own_faces.iter().find(|s| Some(s.slot) == d.slot);
+        let Some(slot) = d.slot.or_else(|| (0..ownface::SLOTS).find(|n| self.own_faces.iter().all(|s| s.slot != *n))) else {
+            return self.faces_error(tr!("ownface.full", n = ownface::SLOTS).into());
+        };
+        let name = Some(d.name.trim()).filter(|n| !n.is_empty()).unwrap_or(tr!("ownface.unnamed")).to_string();
+        let saved = ownface::Saved {
+            slot,
+            name,
+            design: d.design,
+            time: old.map_or_else(|| Local::now().timestamp(), |s| s.time),
+            sent: old.map(|s| s.sent.clone()).unwrap_or_default(),
+        };
+        Arc::make_mut(&mut self.own_faces_view).saving = true;
+        let tx = self.tx.clone();
+        self.rt.spawn_blocking(move || {
+            let r = ownface::write_background(slot, &d.frames, d.speed).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::OwnFaceSaved(saved, send, r));
+        });
+    }
+
+    fn own_face_saved(&mut self, saved: ownface::Saved, send: bool, r: Result<(), String>) {
+        let view = Arc::make_mut(&mut self.own_faces_view);
+        view.saving = false;
+        if let Err(e) = r {
+            return self.faces_error(e);
+        }
+        view.draft = None;
+        let slot = saved.slot;
+        self.own_faces.retain(|s| s.slot != slot);
+        self.own_faces.push(saved);
+        self.own_faces.sort_by_key(|s| s.slot);
+        self.own_faces_changed();
+        if send {
+            self.own_face_show(slot);
+        }
+    }
+
+    fn own_face_show(&mut self, slot: u8) {
+        if self.conn != Conn::Connected {
+            return self.faces_error(tr!("faces.no_link").into());
+        }
+        if self.watchfaces.store.busy.is_some() {
+            return;
+        }
+        let Some(s) = self.own_faces.iter().find(|s| s.slot == slot) else { return };
+        let there = s.sent == s.key(&self.mac);
+        let face = (ownface::id(slot), s.name.clone(), ownface::thumb(s));
+        Arc::make_mut(&mut self.watchfaces).store.error = None;
+        self.set_streaming(false);
+        self.interrupted = false;
+        self.set_mode(DisplayMode::Idle);
+        self.watchface = Some(face);
+        self.watchface_tried = false;
+        if there {
+            self.restore_content();
+        } else {
+            self.own_face_write(slot);
+        }
+    }
+
+    /// Writes the face to the speaker's memory; [`Self::watchface_saved`] shows it.
+    fn own_face_write(&mut self, slot: u8) {
+        let Some(s) = self.own_faces.iter_mut().find(|s| s.slot == slot) else { return };
+        self.watchface_tried = true;
+        self.own_face_key = s.key(&self.mac);
+        s.sent.clear(); // until it is there we do not know what is
+        let (s, id) = (s.clone(), ownface::id(slot));
+        self.own_faces_changed();
+        Arc::make_mut(&mut self.watchfaces).store.busy = Some(id);
+        let send = self.watchfaces_sink();
+        self.rt.spawn_blocking(move || send(watchfaces::Event::Files(id, ownface::build(&s))));
+    }
+
     fn watchface_install(&mut self, asked: Option<i64>) {
         let Some(id) = self.watchface.as_ref().map(|w| w.0).filter(|id| asked == Some(*id)) else { return };
         if self.watchfaces.store.busy.is_some() {
@@ -2976,6 +3105,9 @@ impl Controller {
         }
         if self.watchface_tried {
             return self.faces_error(tr!("faces.not_taken").into());
+        }
+        if let Some(slot) = ownface::slot(id) {
+            return self.own_face_write(slot);
         }
         let (Some(a), Some(s)) = (self.account, self.speaker_id) else { return };
         self.watchface_tried = true;
@@ -2994,6 +3126,10 @@ impl Controller {
         if !ok {
             return self.faces_error(tr!("faces.not_taken").into());
         }
+        if let Some(s) = self.own_faces.iter_mut().find(|s| watchfaces::saved_name(ownface::id(s.slot)) == name) {
+            s.sent = std::mem::take(&mut self.own_face_key);
+            self.own_faces_changed();
+        }
         if self.watchface.as_ref().is_some_and(|w| watchfaces::saved_name(w.0) == name) {
             self.restore_content();
         }
@@ -3002,7 +3138,7 @@ impl Controller {
     fn watchfaces_event(&mut self, serial: u64, ev: watchfaces::Event) {
         let current = serial == self.watchfaces_serial;
         match ev {
-            watchfaces::Event::Files(_, Ok(files)) if self.account.is_some() => self.worker.save_clock(files),
+            watchfaces::Event::Files(id, Ok(files)) if self.account.is_some() || ownface::slot(id).is_some() => self.worker.save_clock(files),
             watchfaces::Event::Files(_, Err(e)) => self.faces_error(e),
             watchfaces::Event::Expired if self.account.is_some() => {
                 self.faces_sign_out();
@@ -3351,6 +3487,8 @@ impl Controller {
                 | Command::FolderSend(_)
                 | Command::CommunityGet(_, true)
                 | Command::FaceShow(_)
+                | Command::OwnFaceShow(_)
+                | Command::OwnFaceSave { send: true }
                 | Command::DesignSave { send: true, .. }
                 | Command::Builtin(_)
                 | Command::Scoreboard { .. }
@@ -3683,6 +3821,42 @@ impl Controller {
                 }
             }
             Command::SendImage => self.send_image(),
+            Command::OwnFaceNew(None) => self.image_as_face(),
+            Command::OwnFaceNew(Some(id)) => {
+                if let Some(p) = self.gallery.file_path(&id) {
+                    self.open_image(p, AfterLoad::Face);
+                }
+            }
+            Command::OwnFaceEdit(slot) => {
+                let Some(s) = self.own_faces.iter().find(|s| s.slot == slot) else { return };
+                match ownface::read_background(slot, usize::MAX) {
+                    Some((frames, speed)) => {
+                        let d = ownface::Draft { slot: Some(slot), name: s.name.clone(), design: s.design, frames, speed, preview: Anim::default() };
+                        self.own_face_draft(d);
+                    }
+                    None => self.faces_error(tr!("ownface.lost").into()),
+                }
+            }
+            Command::OwnFaceChange(name, design) => {
+                if let Some(d) = self.own_faces_view.draft.clone() {
+                    if d.design == design {
+                        Arc::make_mut(&mut self.own_faces_view).draft = Some(ownface::Draft { name, ..d });
+                    } else {
+                        self.own_face_draft(ownface::Draft { name, design, ..d });
+                    }
+                }
+            }
+            Command::OwnFaceSave { send } => self.own_face_save(send),
+            Command::OwnFaceCancel => Arc::make_mut(&mut self.own_faces_view).draft = None,
+            Command::OwnFaceShow(slot) => self.own_face_show(slot),
+            Command::OwnFaceRemove(slot) => {
+                // being written: its place is not free yet
+                if self.watchfaces.store.busy != Some(ownface::id(slot)) {
+                    self.own_faces.retain(|s| s.slot != slot);
+                    let _ = std::fs::remove_file(ownface::file(slot));
+                    self.own_faces_changed();
+                }
+            }
             Command::GalleryOpen(id) => {
                 if let Some(p) = self.gallery.file_path(&id) {
                     self.open_image(p, AfterLoad::Nothing);
@@ -4355,6 +4529,7 @@ impl Controller {
             },
             community: self.community.clone(),
             watchfaces: self.watchfaces_view(),
+            own_faces: self.own_faces_view.clone(),
             screen: ScreenState {
                 status: self.screen.status,
                 has_token: self.screen.restore_token.is_some(),

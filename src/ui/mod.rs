@@ -34,6 +34,7 @@ pub enum UiExit {
 }
 
 pub const PAGE_COUNT: usize = 9;
+pub const FACES_PAGE: usize = 8;
 /// Sizes include the drawn title bar, so the columns below it keep 860 / 700 px.
 pub const WINDOW_SIZE: Vec2 = vec2(1340.0, 860.0 + titlebar::HEIGHT);
 pub const MIN_SIZE: Vec2 = vec2(1080.0, 700.0 + titlebar::HEIGHT);

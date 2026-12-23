@@ -7,6 +7,7 @@ pub mod canvas;
 pub mod color;
 pub mod community;
 pub mod watchfaces;
+pub mod ownface;
 pub mod fonts;
 pub mod frame;
 pub mod gif;
