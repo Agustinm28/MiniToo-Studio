@@ -757,6 +757,11 @@ impl Controller {
         self.load_faces();
         self.request_missing_thumbs();
         self.screen.stale = capture::stale_portal_units();
+        // a reminder that is on goes on by itself
+        let sessions = self.claude.sessions();
+        let fx = self.modes.acquire("water", &mut self.settings, &sessions);
+        self.handle_fx("water", fx);
+        self.modes.release("water", &mut self.settings, &sessions);
         // the picture asked for, Claude mode, live mode / rotation
         if let Some(p) = self.opts.image.clone() {
             self.command(Command::AddPaths(vec![p]));
@@ -2162,7 +2167,7 @@ impl Controller {
     fn sessions_changed(&mut self) {
         self.start_timer(TimerKind::ClaudeApply, 250);
         let sessions = self.claude.sessions();
-        for (id, fx) in self.modes.sessions_changed(&mut self.settings, &sessions) {
+        for (id, fx) in self.modes.tell(&mut self.settings, &sessions, |m, cx| m.on_sessions_changed(cx)) {
             self.handle_fx(id, fx);
         }
     }
@@ -2487,7 +2492,12 @@ impl Controller {
         }
         self.add_log(tr!("log.notification", app = app, text = summary));
         let card = notify_card::render(app, summary, body, notify_card::IconSource::of(n), &crate::i18n::time_hm(&Local::now()));
-        self.show_overlay(card, self.notify_duration as u64 * 1000);
+        let shown = Duration::from_secs(self.notify_duration as u64);
+        self.show_overlay(card, shown.as_millis() as u64);
+        let sessions = self.claude.sessions();
+        for (id, fx) in self.modes.tell(&mut self.settings, &sessions, |m, cx| m.on_notification(cx, shown)) {
+            self.handle_fx(id, fx);
+        }
     }
 
     // ------------------------------------------------------------------ battery

@@ -15,10 +15,12 @@ pub mod atmosphere;
 pub mod blocks;
 pub mod claudestats;
 pub mod clock;
+pub mod dice;
 pub mod forecast;
 pub mod github;
 pub mod lyrics;
 pub mod nowplaying;
+pub mod pet;
 pub mod pomodoro;
 #[cfg(windows)]
 pub mod smtc;
@@ -27,6 +29,7 @@ pub mod tools;
 #[cfg(windows)]
 mod win_gpu;
 pub mod visualizer;
+pub mod water;
 pub mod window;
 
 use crate::api::Anim;
@@ -223,6 +226,9 @@ pub trait LiveMode: Send {
     /// Claude sessions changed (only the statistics mode cares).
     fn on_sessions_changed(&mut self, _cx: &mut ModeCx) {}
 
+    /// A notification came; its card is shown for `card`.
+    fn on_notification(&mut self, _cx: &mut ModeCx, _card: Duration) {}
+
     /// What to send to the device: frames played `step` ms apart, looped. `None` = the
     /// current frame alone.
     fn device_frames(&mut self, _cx: &mut ModeCx) -> Option<(Vec<Frame>, u32)> {
@@ -283,6 +289,16 @@ pub struct LyricsView {
     pub on: bool,
     /// ms ahead of the player
     pub lead: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct WaterView {
+    pub on: bool,
+    /// minutes
+    pub every: u32,
+    /// glasses a day
+    pub goal: u32,
+    pub drunk: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -385,6 +401,7 @@ pub enum ModeView {
     Atmosphere(AtmosphereView),
     /// a loop and nothing to choose
     Loop(Anim),
+    Water(WaterView),
     NowPlaying(NowPlayingView),
     Pomodoro(PomodoroView),
     Timer(TimerView),
@@ -403,6 +420,12 @@ pub enum ModeCommand {
     ClockSearch(String),
     ClockPickCity(City),
     ClockClearCity,
+    Water(WaterView),
+    /// shows the card of the reminder
+    WaterTest,
+    TossCoin,
+    /// how many
+    RollDice(usize),
     Lyrics(LyricsView),
     PlayPause,
     Next,
@@ -469,6 +492,9 @@ impl ModeHost {
             Box::new(nowplaying::NowPlaying::new()),
             Box::new(nowplaying::NowPlaying::vinyl()),
             Box::new(nowplaying::NowPlaying::lyrics()),
+            Box::<pet::Pet>::default(),
+            Box::<water::Water>::default(),
+            Box::<dice::Dice>::default(),
             Box::<window::Window>::default(),
             Box::<blocks::Blocks>::default(),
             Box::<aquarium::Aquarium>::default(),
@@ -603,14 +629,14 @@ impl ModeHost {
         fx
     }
 
-    /// Tells running modes that Claude sessions changed; returns ids with effects.
-    pub fn sessions_changed(&mut self, settings: &mut Settings, sessions: &[Session]) -> Vec<(&'static str, HostEffects)> {
+    /// Tells the running modes something; returns ids with effects.
+    pub fn tell(&mut self, settings: &mut Settings, sessions: &[Session], what: impl Fn(&mut dyn LiveMode, &mut ModeCx)) -> Vec<(&'static str, HostEffects)> {
         let mut all = Vec::new();
         for i in 0..self.slots.len() {
             if self.slots[i].refs == 0 {
                 continue;
             }
-            let ((), fx) = self.call(i, settings, sessions, |m, cx| m.on_sessions_changed(cx));
+            let ((), fx) = self.call(i, settings, sessions, &what);
             all.push((self.slots[i].mode.id(), fx));
         }
         all

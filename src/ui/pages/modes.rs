@@ -3,7 +3,7 @@
 
 use super::{area, city};
 use crate::api::{Builtin, GAME_KEYS, SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
-use crate::live::{STUDIO, AtmosphereView, ClaudeStatsView, ClockView, GithubView, LyricsView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, nowplaying, tools};
+use crate::live::{STUDIO, AtmosphereView, ClaudeStatsView, ClockView, GithubView, LyricsView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, WaterView, dice, nowplaying, tools, water};
 use crate::ui::Cx;
 use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::{self, PixStyle};
@@ -62,8 +62,11 @@ pub fn icon_of(id: &str) -> &'static str {
         "window" => "window",
         "blocks" => "blocks",
         "aquarium" => "fish",
+        "pet" => "paw",
         "vinyl" => "disc",
         "lyrics" => "text",
+        "water" => "drop",
+        "dice" => "dice",
         "sysmon" => "sysmon",
         "nowplaying" => "music",
         "pomodoro" => "timer",
@@ -436,6 +439,45 @@ fn player_settings(ui: &mut Ui, cx: &mut Cx, id: &str, v: &NowPlayingView) {
             }
         });
         w::hint_small(ui, tr!("modes.lyrics.lead_hint"), 11.0);
+    }
+}
+
+fn water_settings(ui: &mut Ui, cx: &mut Cx, v: &WaterView) {
+    let send = |cx: &Cx, v: WaterView| send_mode(cx, "water", ModeCommand::Water(v));
+    w::row(ui, 33.0, 8.0, |ui| {
+        if Key::new(tr!("modes.water.drank")).icon("plus").accent(true).show(ui).clicked() {
+            send(cx, WaterView { drunk: (v.drunk + 1).min(99), ..v.clone() });
+        }
+        if Key::icon_only("minus").tip(tr!("modes.water.less")).enabled(v.drunk > 0).show(ui).clicked() {
+            send(cx, WaterView { drunk: v.drunk.saturating_sub(1), ..v.clone() });
+        }
+    });
+    if w::switch(ui, v.on, tr!("modes.water.on"), true).clicked() {
+        send(cx, WaterView { on: !v.on, ..v.clone() });
+    }
+    let rows = [(tr!("modes.water.every"), "water-every", v.every, water::EVERY, 5), (tr!("modes.water.goal"), "water-goal", v.goal, water::GOAL, 1)];
+    let lw = rows.iter().map(|r| w::text_width(ui, r.0, w::font(13.0))).fold(0.0, f32::max) + 12.0;
+    for (i, (label, id, value, (min, max), step)) in rows.into_iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            label_col(ui, label, lw);
+            if let Some(n) = Spin::new(id, value as i64, min, max).step(step).show(ui) {
+                let n = n as u32;
+                send(cx, if i == 0 { WaterView { every: n, ..v.clone() } } else { WaterView { goal: n, ..v.clone() } });
+            }
+        });
+    }
+    if Key::new(tr!("modes.water.test")).icon("send").show(ui).clicked() {
+        send_mode(cx, "water", ModeCommand::WaterTest);
+    }
+    w::hint_small(ui, tr!("modes.water.hint"), 11.0);
+}
+
+fn dice_settings(ui: &mut Ui, cx: &mut Cx) {
+    let labels: Vec<String> = std::iter::once(tr!("modes.dice.coin").to_string()).chain((1..=dice::MAX_DICE).map(|n| trn!("modes.dice.roll", n))).collect();
+    let keys = labels.iter().enumerate().map(|(i, l)| Key::new(l).icon(if i == 0 { "circle" } else { "dice" }).accent(true)).collect();
+    if let Some(i) = w::flow_keys(ui, None, keys, 8.0) {
+        send_mode(cx, "dice", if i == 0 { ModeCommand::TossCoin } else { ModeCommand::RollDice(i) });
     }
 }
 
@@ -1041,8 +1083,13 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
                 w::hint_small(ui, tr!("modes.atmosphere.hint"), 11.0);
             }
             (ModeView::NowPlaying(v), id) => player_settings(ui, cx, id, v),
+            (ModeView::Water(v), _) => water_settings(ui, cx, v),
+            (_, "dice") => dice_settings(ui, cx),
             (ModeView::Loop(_), "aquarium") => {
                 w::hint(ui, tr!("modes.aquarium.hint"));
+            }
+            (ModeView::Loop(_), _) => {
+                w::hint(ui, tr!("modes.pet.hint"));
             }
             (_, "blocks") => {
                 w::hint(ui, tr!("modes.blocks.hint"));
