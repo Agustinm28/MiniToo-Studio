@@ -29,19 +29,19 @@ pub async fn poll(mac: String) -> BatteryInfo {
     }
 }
 
-/// `Device1.Connect()` with a 30 s timeout.
-pub async fn connect_audio(mac: String) -> Result<(), String> {
+/// `Device1.Connect()` or `Disconnect()` with a 30 s timeout; on Windows only the audio.
+pub async fn connect_audio(mac: String, on: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        linux::connect_audio(&mac).await
+        linux::connect_audio(&mac, on).await
     }
     #[cfg(windows)]
     {
-        tokio::task::spawn_blocking(move || windows::connect_audio(&mac)).await.map_err(|e| e.to_string())?
+        tokio::task::spawn_blocking(move || windows::connect_audio(&mac, on)).await.map_err(|e| e.to_string())?
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = mac;
+        let _ = (mac, on);
         Err(tr!("bluez.unsupported").into())
     }
 }
@@ -157,9 +157,9 @@ pub mod windows {
         BatteryInfo { percent: battery(mac), audio_connected: win_audio::connected(&name) || win_audio::connected(win_audio::USB_NAME), found: paired }
     }
 
-    pub fn connect_audio(mac: &str) -> Result<(), String> {
+    pub fn connect_audio(mac: &str, on: bool) -> Result<(), String> {
         let name = device_name(mac).unwrap_or_default();
-        match win_audio::reconnect(&name) {
+        match win_audio::connect(&name, on) {
             Ok(true) => Ok(()),
             Ok(false) => Err(crate::tr!("bluez.no_audio_device").to_string()),
             Err(e) => Err(e.message()),
@@ -345,13 +345,13 @@ mod linux {
         reply.body().deserialize::<Objects>().map_err(|e| tr!("bluez.bad_reply", error = e))
     }
 
-    pub async fn connect_audio(mac: &str) -> Result<(), String> {
+    pub async fn connect_audio(mac: &str, on: bool) -> Result<(), String> {
         let conn = system().await?;
         let objects = managed_objects(&conn).await?;
         let path = super::device_path(&objects, mac)
             .ok_or_else(|| tr!("bluez.device_not_found", mac = mac))?
             .to_string();
-        call(&conn, &path, "org.bluez.Device1", "Connect", &(), Duration::from_secs(30))
+        call(&conn, &path, "org.bluez.Device1", if on { "Connect" } else { "Disconnect" }, &(), Duration::from_secs(30))
             .await
             .map(drop)
             .map_err(|e| tr!("bluez.connect_failed", error = e))

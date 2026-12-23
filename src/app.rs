@@ -125,7 +125,7 @@ pub enum Msg {
     Playing(Vec<String>),
     #[cfg(windows)]
     WindowsVolume(Option<f32>),
-    AudioConnect(Result<(), String>),
+    AudioConnect(bool, Result<(), String>),
     SoundPlayed(Result<(), String>),
     Discovered(Result<Vec<(String, String)>, String>),
     GalleryThumb(String, Option<Frame>),
@@ -318,6 +318,8 @@ pub struct Controller {
     /// audio source (work mode) the speaker was asked for; it drops the link while it changes
     /// and shows a screen of its own
     source_want: Option<u8>,
+    /// the user connected with the button: the audio follows once the speaker answers
+    audio_want: bool,
     /// look at the work mode after this connection, see `UsbCheck`
     #[cfg(windows)]
     usb_check: bool,
@@ -595,6 +597,7 @@ impl Controller {
             noise_from: settings.int_in("noise/from", 0, 0, 255) as u8,
             noise_since: Instant::now(),
             source_want: None,
+            audio_want: false,
             #[cfg(windows)]
             usb_check: false,
             #[cfg(windows)]
@@ -870,9 +873,9 @@ impl Controller {
             Msg::SoundLinks(l, default) => self.on_sound_links(l, default),
             #[cfg(windows)]
             Msg::Hotkey(i) => self.on_hotkey(i),
-            Msg::AudioConnect(r) => {
+            Msg::AudioConnect(on, r) => {
                 match r {
-                    Ok(()) => self.add_log(tr!("log.audio_connected")),
+                    Ok(()) => self.add_log(if on { tr!("log.audio_connected") } else { tr!("log.audio_disconnected") }),
                     Err(e) => self.add_log(tr!("log.audio_error", error = e)),
                 }
                 self.start_timer(TimerKind::Battery, 3000);
@@ -1153,6 +1156,22 @@ impl Controller {
         }
     }
 
+    /// Connects the speaker as audio, or takes it off.
+    fn connect_audio(&mut self, on: bool) {
+        if !self.bluez_found {
+            self.add_log(tr!("log.bluez_not_found"));
+            return;
+        }
+        if on {
+            self.add_log(tr!("log.connecting_audio"));
+        }
+        let (mac, tx) = (self.mac.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let r = bluez::connect_audio(mac, on).await;
+            let _ = tx.send(Msg::AudioConnect(on, r));
+        });
+    }
+
     fn apply_device_config(&mut self) {
         self.worker.configure(self.worker_config());
     }
@@ -1166,6 +1185,9 @@ impl Controller {
                     LinkState::Connected => Conn::Connected,
                 };
                 if s == LinkState::Connected {
+                    if std::mem::take(&mut self.audio_want) {
+                        self.connect_audio(true);
+                    }
                     self.game = false;
                     self.sound_route.settle = SoundRoute::SETTLE;
                     // once the speaker tells its volume, that of the rules is set (or given back) again
@@ -2522,7 +2544,7 @@ impl Controller {
             if self.conn == Conn::Connected && (2..=6).contains(&self.sound_route.missing) {
                 let mac = self.mac.clone();
                 self.rt.spawn_blocking(move || {
-                    if let Err(e) = bluez::windows::connect_audio(&mac) {
+                    if let Err(e) = bluez::windows::connect_audio(&mac, true) {
                         log::debug!("connect audio: {e}");
                     }
                 });
@@ -3418,12 +3440,17 @@ impl Controller {
             Command::PreviewClaude(_) => {}
 
             Command::Connect(on) => {
+                let audio = self.settings.bool("device/buttonAudio", true);
+                self.audio_want = on && audio;
                 if on {
                     self.add_log(tr!("log.connecting", mac = self.mac));
                     self.worker.set_want_connected(true);
                 } else {
                     self.set_streaming(false);
                     self.worker.set_want_connected(false);
+                    if audio {
+                        self.connect_audio(false);
+                    }
                 }
             }
             Command::SetBrightness(v) => {
@@ -3509,18 +3536,7 @@ impl Controller {
                 }
                 None => self.add_log(tr!("log.bad_hex", text = text)),
             },
-            Command::ConnectAudio => {
-                if !self.bluez_found {
-                    self.add_log(tr!("log.bluez_not_found"));
-                    return;
-                }
-                self.add_log(tr!("log.connecting_audio"));
-                let (mac, tx) = (self.mac.clone(), self.tx.clone());
-                self.rt.spawn(async move {
-                    let r = bluez::connect_audio(mac).await;
-                    let _ = tx.send(Msg::AudioConnect(r));
-                });
-            }
+            Command::ConnectAudio => self.connect_audio(true),
             Command::Discover => {
                 if self.discovering {
                     return;
@@ -3566,6 +3582,7 @@ impl Controller {
                 self.apply_device_config();
             }
             Command::SetAutoConnect(v) => self.settings.set_bool("device/autoConnect", v),
+            Command::SetButtonAudio(v) => self.settings.set_bool("device/buttonAudio", v),
             Command::SetKeepalive(v) => {
                 self.settings.set_int("device/keepalive", v.min(600) as i64);
                 self.apply_device_config();
@@ -4240,6 +4257,7 @@ impl Controller {
                 mac: self.mac.clone(),
                 channel: self.settings.int_in("device/channel", 1, 1, 30) as u8,
                 auto_connect: self.settings.bool("device/autoConnect", true),
+                button_audio: self.settings.bool("device/buttonAudio", true),
                 keepalive: self.settings.int_in("device/keepalive", 60, 0, 600) as u32,
                 chunk_delay: self.settings.int_in("device/chunkDelay", 2, 0, 60) as u32,
                 zstd_level: self.zstd_level(),

@@ -337,6 +337,11 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
                     cx.send(Command::SetAutoConnect(!s.auto_connect));
                 }
             });
+            grid_row(ui, "", lw, |ui| {
+                if w::checkbox(ui, s.button_audio, tr!("settings.button_audio"), true).clicked() {
+                    cx.send(Command::SetButtonAudio(!s.button_audio));
+                }
+            });
             let icon = if st.advanced { "up" } else { "down" };
             if Key::new(tr!("settings.advanced")).icon(icon).flat().show(ui).clicked() {
                 st.advanced = !st.advanced;

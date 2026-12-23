@@ -11,7 +11,7 @@ use windows::Win32::Media::KernelStreaming::{IKsControl, KSIDENTIFIER, KSIDENTIF
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Result};
 
-/// `KSPROPSETID_BtAudio`; property 0 is the one-shot reconnect.
+/// `KSPROPSETID_BtAudio`; property 0 is the one-shot reconnect, 1 the disconnect.
 const BT_AUDIO: GUID = GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d);
 
 /// Name of the speaker's USB sound card (`VID_4C4A&PID_4E55`); unlike the Bluetooth one it does
@@ -165,8 +165,8 @@ pub fn set_volume(level: f32) -> Result<()> {
     Ok(())
 }
 
-/// Asks the Bluetooth audio driver to connect; `false`: Windows has no audio device for it.
-pub fn reconnect(name: &str) -> Result<bool> {
+/// Asks the Bluetooth audio driver to connect or disconnect; `false`: Windows has no audio device for it.
+pub fn connect(name: &str, on: bool) -> Result<bool> {
     let e = enumerator()?;
     let mut asked = false;
     for d in endpoints(&e, name, DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0))? {
@@ -179,7 +179,7 @@ pub fn reconnect(name: &str) -> Result<bool> {
                 CoTaskMemFree(Some(id.0 as *const _));
                 let Ok(ks) = filter.and_then(|f| f.Activate::<IKsControl>(CLSCTX_ALL, None)) else { continue };
                 let property = KSIDENTIFIER {
-                    Anonymous: KSIDENTIFIER_0 { Anonymous: KSIDENTIFIER_0_0 { Set: BT_AUDIO, Id: 0, Flags: KSPROPERTY_TYPE_GET } },
+                    Anonymous: KSIDENTIFIER_0 { Anonymous: KSIDENTIFIER_0_0 { Set: BT_AUDIO, Id: !on as u32, Flags: KSPROPERTY_TYPE_GET } },
                 };
                 let mut returned = 0;
                 asked |= ks.KsProperty(&property, size_of::<KSIDENTIFIER>() as u32, std::ptr::null_mut(), 0, &mut returned).is_ok();
@@ -187,4 +187,29 @@ pub fn reconnect(name: &str) -> Result<bool> {
         }
     }
     Ok(asked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs the speaker, with its Bluetooth audio connected and not in use.
+    #[test]
+    #[ignore]
+    fn takes_the_audio_off_and_back() {
+        let name = std::env::var("MINITOO_AUDIO").unwrap_or("Divoom MiniToo-Audio".into());
+        assert!(connected(&name), "not connected");
+        assert_ne!(output_id(&name), default_id(), "in use");
+        let wait = |on| (0..60).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            connected(&name) == on
+        });
+        assert!(connect(&name, false).unwrap());
+        let off = wait(false);
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        let stays = !connected(&name);
+        let asked = connect(&name, true);
+        assert!(wait(true), "back: {asked:?}");
+        assert!(off && stays, "off {off}, stays off {stays}");
+    }
 }

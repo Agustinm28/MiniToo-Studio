@@ -171,7 +171,12 @@ fn mock(ui: &mut Ui, cx: &mut Cx, origin: egui::Pos2) {
     painter.circle_stroke(dc, 11.0, Stroke::new(2.0, hex(0xa8301f)));
     let hl = Rect::from_min_size(dc + vec2(-6.0, -8.0), vec2(8.0, 4.0));
     painter.rect_filled(hl, 2, hex(0xff9a86).gamma_multiply(0.8));
-    let kresp = w::tip(kresp, if d.conn == Conn::Disconnected { tr!("panel.connect") } else { tr!("panel.disconnect") });
+    let kresp = w::tip(kresp, match (d.conn == Conn::Disconnected, cx.snap.settings.button_audio) {
+        (true, true) => tr!("panel.connect"),
+        (false, true) => tr!("panel.disconnect"),
+        (true, false) => tr!("panel.connect_control"),
+        (false, false) => tr!("panel.disconnect_control"),
+    });
     if kresp.clicked() {
         cx.send(Command::Connect(d.conn == Conn::Disconnected));
     }

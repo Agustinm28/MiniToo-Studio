@@ -381,6 +381,8 @@ pub struct SettingsView {
     pub mac: String,
     pub channel: u8,
     pub auto_connect: bool,
+    /// the button of the panel takes the Bluetooth audio with it
+    pub button_audio: bool,
     pub keepalive: u32,
     pub chunk_delay: u32,
     pub zstd_level: i32,
@@ -886,6 +888,7 @@ pub enum Command {
     SetMac(String),
     SetChannel(u8),
     SetAutoConnect(bool),
+    SetButtonAudio(bool),
     SetKeepalive(u32),
     SetChunkDelay(u32),
     SetZstdLevel(i32),
