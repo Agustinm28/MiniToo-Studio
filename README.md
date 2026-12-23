@@ -36,6 +36,9 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
   through ImageMagick, if installed). Crop with a draggable 5:4 frame, fit or stretch, pixel-art
   mode with nearest-neighbour scaling. Everything you send lands in a local gallery with
   favourites.
+- 🌐 **Community.** Search and browse the works of the Divoom community without an account, always
+  with their author, and send one to the speaker or keep it in the gallery. The service is not
+  official and may change; encrypted works are left out.
 - 🖥️ **Screen mirroring.** Pick a monitor or a window through the desktop portal and stream an
   area of it at up to 20 fps. The choice is remembered, so the dialog shows up only once.
 - ⏱️ **Live modes** that draw themselves and keep the speaker up to date:

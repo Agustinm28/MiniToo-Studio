@@ -1,6 +1,7 @@
-//! The six pages (§16.7–16.12).
+//! The pages (§16.7–16.12).
 
 mod claude;
+mod community;
 mod device;
 mod image;
 pub(crate) mod modes;
@@ -19,6 +20,7 @@ pub struct Pages {
     claude: claude::State,
     device: device::State,
     settings: settings::State,
+    community: community::State,
 }
 
 impl Pages {
@@ -28,6 +30,7 @@ impl Pages {
             1 => screen::show(ui, cx, &mut self.screen),
             2 => modes::show(ui, cx, &mut self.modes),
             3 => claude::show(ui, cx, &mut self.claude),
+            6 => community::show(ui, cx, &mut self.community),
             4 => device::show(ui, cx, &mut self.device),
             _ => settings::show(ui, cx, &mut self.settings),
         }

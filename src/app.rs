@@ -4,6 +4,7 @@
 //! batch a fresh [`Snapshot`] is published for the front-ends.
 
 use crate::api::*;
+use crate::community;
 use crate::claude::{self, ClaudeMonitor, ClaudeState};
 use crate::faces;
 use crate::frame::{Content, Frame};
@@ -142,6 +143,7 @@ pub enum Msg {
     RuleImage(String, Result<(Vec<Frame>, u32), String>),
     FolderThumb(PathBuf, Option<Frame>),
     /// the number of the listing it belongs to
+    Community(u64, community::Event),
     ImageLoaded { req: u64, path: PathBuf, result: Result<Arc<Animation>, String>, then: AfterLoad },
     Rendered { req: u64, key: RenderKey, frames: Vec<Frame>, speed: u32, send: bool },
     PortalRestart(Result<(), String>),
@@ -292,7 +294,11 @@ pub struct Controller {
     image_req: u64,
     render_req: u64,
     image_error: Option<String>,
+    http: reqwest::Client,
+    community: Arc<community::View>,
+    community_serial: u64,
     /// downloads of the current listing
+    community_task: Option<tokio::task::JoinHandle<()>>,
     gallery: Gallery,
     gallery_view: Arc<Vec<GalleryItemView>>,
     folder_view: Arc<Vec<FolderItemView>>,
@@ -450,6 +456,7 @@ impl Controller {
                 let _ = mtx.send(Msg::Mode(e));
             }),
         };
+        let http = services.http.clone();
         let modes = ModeHost::new(services);
         let mut rotation = Rotation::new(modes.ids().iter().map(|s| s.to_string()).collect());
         rotation.set_members(&settings.list("live/rotation"));
@@ -565,6 +572,10 @@ impl Controller {
             image_req: 0,
             render_req: 0,
             image_error: None,
+            http,
+            community: Arc::new(community::View { fit: Fit::from_i64(settings.int_in("community/fit", 0, 0, 2)), ..Default::default() }),
+            community_serial: 0,
+            community_task: None,
             gallery,
             gallery_view: Arc::new(Vec::new()),
             folder_view: Arc::new(Vec::new()),
@@ -920,6 +931,7 @@ impl Controller {
                     self.gallery_changed = true;
                 }
             }
+            Msg::Community(serial, ev) => self.community_event(serial, ev),
             Msg::ImageLoaded { req, path, result, then } => self.image_loaded(req, path, result, then),
             Msg::Rendered { req, key, frames, speed, send } => self.rendered(req, key, frames, speed, send),
             Msg::PortalRestart(r) => {
@@ -2665,6 +2677,97 @@ impl Controller {
         }
     }
 
+    fn community_sink(&self) -> impl Fn(community::Event) + Clone + Send + 'static {
+        let (tx, serial) = (self.tx.clone(), self.community_serial);
+        move |e| {
+            let _ = tx.send(Msg::Community(serial, e));
+        }
+    }
+
+    fn community_more(&mut self) {
+        let Some(from) = Arc::make_mut(&mut self.community).next() else { return };
+        let (http, query, send) = (self.http.clone(), self.community.query.clone(), self.community_sink());
+        self.community_task = Some(self.rt.spawn(async move {
+            send(community::Event::Page(community::list(&http, &query, from).await));
+        }));
+    }
+
+    fn community_get(&mut self, id: i64, send: bool) {
+        // a work saved before does not travel again
+        let end = community::file_end(id);
+        if let Some(e) = self.gallery.items().iter().find(|e| e.name.ends_with(&end)) {
+            if send {
+                self.community_show(e.id.clone(), true);
+            }
+            return;
+        }
+        let Some(art) = self.community.items.iter().find(|a| a.id == id).cloned() else { return };
+        if self.community.busy.is_some() {
+            return;
+        }
+        let view = Arc::make_mut(&mut self.community);
+        view.busy = Some(id);
+        view.error = None;
+        let (http, sink) = (self.http.clone(), self.community_sink());
+        self.rt.spawn(async move {
+            sink(community::Event::File(id, send, community::fetch(&http, &art).await));
+        });
+    }
+
+    /// Gives a work of the gallery the chosen fit, unless its crop was moved by hand.
+    fn community_show(&mut self, id: String, send: bool) {
+        let (Some(e), Some(path)) = (self.gallery.entry(&id), self.gallery.file_path(&id)) else { return };
+        let crop = media::default_crop(e.width, e.height);
+        let by_hand = e.settings.is_some_and(|s| (s.crop.x - crop.x).abs() + (s.crop.y - crop.y).abs() + (s.crop.w - crop.w).abs() > 0.001);
+        if !by_hand {
+            let s = ItemSettings { fit: self.community.fit, pixel_art: media::auto_pixel_art(e.width, e.height), crop };
+            self.gallery.update(&id, s, None);
+            let (tx, path) = (self.tx.clone(), path.clone());
+            self.rt.spawn_blocking(move || {
+                let _ = tx.send(Msg::GalleryThumb(id, crate::gallery::render_file(&path, Some(s))));
+            });
+        }
+        self.gallery_changed = true;
+        self.schedule_gallery_save();
+        if send {
+            self.open_image(path, AfterLoad::Send(None));
+        }
+    }
+
+    fn community_event(&mut self, serial: u64, ev: community::Event) {
+        let current = serial == self.community_serial;
+        match ev {
+            community::Event::Page(p) if current => {
+                let new = Arc::make_mut(&mut self.community).add(p);
+                let (http, send) = (self.http.clone(), self.community_sink());
+                self.community_task = Some(self.rt.spawn(community::thumbs(http, new, send)));
+            }
+            community::Event::Thumb(id, thumb) if current => {
+                Arc::make_mut(&mut self.community).downloaded(id, thumb);
+            }
+            community::Event::File(id, send, result) => {
+                let view = Arc::make_mut(&mut self.community);
+                if view.busy == Some(id) {
+                    view.busy = None;
+                }
+                let path = match result {
+                    Ok(p) => p,
+                    Err(e) => {
+                        view.error = Some(e.clone());
+                        self.add_log(e);
+                        return;
+                    }
+                };
+                let added = self.gallery.add(&path, None);
+                let _ = std::fs::remove_file(&path);
+                let _ = path.parent().map(std::fs::remove_dir);
+                let Some(id) = added else { return };
+                self.community_show(id, send);
+            }
+            _ => {}
+        }
+    }
+
     fn request_missing_thumbs(&mut self) {
         if self.thumbs_running {
             return;
@@ -2899,6 +3002,7 @@ impl Controller {
                 | Command::SendImage
                 | Command::GallerySend(_)
                 | Command::FolderSend(_)
+                | Command::CommunityGet(_, true)
                 | Command::Builtin(_)
                 | Command::Scoreboard { .. }
         ) {
@@ -3283,6 +3387,20 @@ impl Controller {
                 self.request_missing_thumbs_quiet();
                 self.gallery_changed = true;
             }
+            Command::CommunityFind(q) => {
+                if let Some(t) = self.community_task.take() {
+                    t.abort();
+                }
+                self.community_serial += 1;
+                self.community = Arc::new(community::View::new(q, self.community.fit));
+                self.community_more();
+            }
+            Command::CommunityMore => self.community_more(),
+            Command::CommunityFit(f) => {
+                Arc::make_mut(&mut self.community).fit = f;
+                self.settings.set_int("community/fit", f as i64);
+            }
+            Command::CommunityGet(id, send) => self.community_get(id, send),
             Command::FolderOpen(p) => self.open_image(p, AfterLoad::Nothing),
             Command::FolderSend(p) => self.open_image(p, AfterLoad::Send(None)),
 
@@ -3853,6 +3971,7 @@ impl Controller {
                 filter: self.gallery.filter,
                 error: self.image_error.clone(),
             },
+            community: self.community.clone(),
             screen: ScreenState {
                 status: self.screen.status,
                 has_token: self.screen.restore_token.is_some(),

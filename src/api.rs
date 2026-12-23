@@ -453,6 +453,7 @@ pub struct Snapshot {
     pub device: DeviceView,
     pub settings: SettingsView,
     pub image: ImageState,
+    pub community: Arc<crate::community::View>,
     pub screen: ScreenState,
     pub modes: Vec<ModeInfo>,
     pub rotation: RotationState,
@@ -927,6 +928,14 @@ pub enum Command {
     FolderOpen(PathBuf),
     FolderSend(PathBuf),
 
+    // ---- community
+    /// starts a listing
+    CommunityFind(crate::community::Query),
+    /// the next page
+    CommunityMore,
+    CommunityFit(Fit),
+    /// a work to the gallery and, with `true`, to the speaker
+    CommunityGet(i64, bool),
 
     // ---- screen
     /// open the portal dialog (forget the remembered source)

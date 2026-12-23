@@ -1,4 +1,4 @@
-//! Navigation column (§16.5): logo, six page keys with LEDs, the theme key.
+//! Navigation column (§16.5): logo, page keys with LEDs, the theme key.
 
 use super::pixel::{self, PixStyle};
 use super::theme::{WHITE, hex, pal};
@@ -12,14 +12,19 @@ pub struct NavOut {
     pub toggle_theme: bool,
 }
 
+/// The places of the pages in the column, by their numbers in `PAGES`.
+const ORDER: [usize; super::PAGE_COUNT] = [0, 6, 1, 2, 3, 4, 5];
+
 /// Pages: (title key, subtitle key, icon). Texts go through `tr!` where they are shown.
-pub const PAGES: [(&str, &str, &str); 6] = [
+/// The number of the current one is kept in the settings: new pages go at the end.
+pub const PAGES: [(&str, &str, &str); super::PAGE_COUNT] = [
     ("nav.image", "nav.image_sub", "image"),
     ("nav.screen", "nav.screen_sub", "screen"),
     ("nav.modes", "nav.modes_sub", "modes"),
     ("nav.claude", "nav.claude_sub", "claude"),
     ("nav.device", "nav.device_sub", "device"),
     ("nav.settings", "nav.settings_sub", "settings"),
+    ("nav.community", "nav.community_sub", "search"),
 ];
 
 fn page_mode(i: usize) -> Option<DisplayMode> {
@@ -57,7 +62,8 @@ pub fn show(ui: &mut Ui, snap: &Snapshot, current: usize, narrow: bool, theme: T
 
     let claude_alert = snap.claude.state == ClaudeState::Alerting;
     let mut y = logo_top + if narrow { 36.0 } else { logo_h } + 14.0 + 8.0;
-    for (i, (name, sub, icon)) in PAGES.iter().enumerate() {
+    for i in ORDER {
+        let (name, sub, icon) = &PAGES[i];
         let (name, sub) = (tr!(*name), tr!(*sub));
         let rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), 54.0));
         y += 54.0 + 8.0;
