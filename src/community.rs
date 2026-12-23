@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-const API: &str = "https://app.divoom-gz.com/";
+pub(crate) const API: &str = "https://app.divoom-gz.com/";
 const FILES: &str = "https://f.divoom-gz.com/";
 /// 128, 256 pixels and round 256: never encrypted.
 const LARGE: u32 = 16 | 32 | 64;
@@ -124,8 +124,8 @@ impl View {
 }
 
 pub struct Page {
-    items: Vec<Art>,
-    more: bool,
+    pub items: Vec<Art>,
+    pub more: bool,
 }
 
 pub enum Event {
@@ -136,15 +136,19 @@ pub enum Event {
     File(i64, bool, Result<PathBuf, String>),
 }
 
+/// Whether the name of a file can become a part of an address.
+pub(crate) fn plain_file(file: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.');
+    !file.is_empty() && !file.contains("..") && file.chars().all(plain)
+}
+
 fn parse_art(o: &Value) -> Option<Art> {
     if ["IsDel", "HideFlag", "PrivateFlag"].iter().any(|k| o.get(k).and_then(Value::as_i64).unwrap_or(0) != 0) {
         return None;
     }
     let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     let file = o.get("FileId")?.as_str()?.to_string();
-    // it becomes a part of an address
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.');
-    if file.is_empty() || file.contains("..") || !file.chars().all(plain) {
+    if !plain_file(&file) {
         return None;
     }
     Some(Art { id: o.get("GalleryId")?.as_i64()?, file, name: text("FileName"), author: text("UserName"), likes: o.get("LikeCnt").and_then(Value::as_i64).unwrap_or(0), thumb: None })
@@ -186,7 +190,7 @@ pub async fn list(http: &reqwest::Client, q: &Query, from: usize) -> Result<Page
     }
 }
 
-async fn download(http: &reqwest::Client, file: &str) -> Result<Vec<u8>, String> {
+pub(crate) async fn download(http: &reqwest::Client, file: &str) -> Result<Vec<u8>, String> {
     let mut r = http.get(format!("{FILES}{file}")).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
     let mut out = Vec::new();
     while let Some(part) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
@@ -208,7 +212,7 @@ pub async fn thumbs(http: reqwest::Client, items: Vec<Art>, send: impl Fn(Event)
         set.spawn(async move {
             for a in mine {
                 let thumb = match download(&http, &a.file).await {
-                    Ok(b) => tokio::task::spawn_blocking(move || Work::decode(&b, 1).and_then(|(w, n)| Some((w.thumb()?, n)))).await.ok().flatten(),
+                    Ok(b) => tokio::task::spawn_blocking(move || Work::preview(&b)).await.ok().flatten(),
                     Err(_) => None,
                 };
                 send(Event::Thumb(a.id, thumb));
@@ -253,14 +257,26 @@ pub struct Work {
 impl Work {
     /// `max_frames` limits what is decoded; the second value is how many the file announces.
     pub fn decode(b: &[u8], max_frames: usize) -> Option<(Work, usize)> {
+        if let &[0x11, rows, columns, ref rest @ ..] = b {
+            // a single picture: its length is not enciphered
+            let side = columns as usize * 16;
+            if rows != columns || !matches!(side, 64 | 128) {
+                return None;
+            }
+            let (len, rest) = rest.split_first_chunk::<4>()?;
+            let frame = lzo_frame(decipher(rest).get(..u32::from_be_bytes(*len) as usize)?, side)?;
+            return Some((Work { size: (side as u32, side as u32), delay_ms: 100, frames: vec![frame] }, 1));
+        }
         let &[format, count, d1, d0, rows, columns, ref rest @ ..] = b else { return None };
         let (w, h) = (columns as usize * 16, rows as usize * 16);
-        if !matches!((w, h), (64, 64) | (128, 128) | (256, 256)) || count == 0 {
+        if !matches!((w, h), (64, 64) | (128, 128) | (256, 256) | (160, 128)) || count == 0 || (w != h && format != 0x23) {
             return None;
         }
         let frames = match format {
             0x1a if w < 256 => palette_frames(rest, w, count as usize, max_frames),
+            0x12 => lzo_frames(rest, w, max_frames.min(count as usize)),
             0x1f | 0x29 => jpeg_frames(rest, w, max_frames.min(count as usize)),
+            0x23 if w != h => screen_frames(rest, w, h, max_frames.min(count as usize)),
             0x2a => {
                 let start = rest.windows(4).take(64).position(|m| m == [0x28, 0xb5, 0x2f, 0xfd])?;
                 let want = w * h * 3 * max_frames.min(count as usize);
@@ -272,6 +288,19 @@ impl Work {
             _ => return None,
         };
         (!frames.is_empty()).then_some((Work { size: (w as u32, h as u32), delay_ms: u16::from_be_bytes([d1, d0]).max(20), frames }, count as usize))
+    }
+
+    /// A picture of the store: a work, or a common image.
+    pub fn preview(b: &[u8]) -> Option<(Frame, usize)> {
+        if let Some((w, n)) = Work::decode(b, 1) {
+            return Some((w.thumb()?, n));
+        }
+        // some formats are a common image after a short head
+        let starts = |b: &[u8]| [&b"GIF8"[..], b"RIFF", b"\x89PNG", b"\xff\xd8\xff"].iter().any(|m| b.starts_with(m));
+        let at = (0..b.len().min(256)).find(|at| starts(&b[*at..]))?;
+        let img = image::load_from_memory(&b[at..]).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        Some((media::render(&img, media::default_crop(w, h), Fit::Fit, media::auto_pixel_art(w, h)), 1))
     }
 
     /// The first picture whole on the speaker's screen; the Community page enlarges it to the chosen fit.
@@ -371,6 +400,13 @@ fn palette_frame(f: &[u8], side: usize, palette: &mut Vec<[u8; 3]>) -> Option<Ve
                 }
             }
         }
+        0x14 => {
+            let bits = bits_for(all.len());
+            for (i, (x, y)) in quarters(side).enumerate() {
+                let v = p.bits(i * bits, bits);
+                p.dot(x, y, &all, v);
+            }
+        }
         0x13 | 0x15 => {
             for (x, y) in quarters(side / 64) {
                 p.block(64, x * 64, y * 64, &all)?;
@@ -379,6 +415,143 @@ fn palette_frame(f: &[u8], side: usize, palette: &mut Vec<[u8; 3]>) -> Option<Ve
         _ => return None,
     }
     Some(p.out)
+}
+
+/// The older pictures are enciphered with a key that every device has.
+fn decipher(b: &[u8]) -> Vec<u8> {
+    use aws_lc_rs::cipher::{AES_128, DecryptingKey, DecryptionContext, UnboundCipherKey};
+    use aws_lc_rs::iv::FixedLength;
+    let mut plain = b[..b.len() / 16 * 16].to_vec();
+    let context = DecryptionContext::Iv128(FixedLength::from(b"1234567890123456"));
+    let key = UnboundCipherKey::new(&AES_128, b"78hrey23y28ogs89").and_then(DecryptingKey::cbc);
+    match key.and_then(|k| k.decrypt(&mut plain, context).map(|_| ())) {
+        Ok(()) => plain,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Pictures of format 0x12: each is its length BE32 and LZO data.
+fn lzo_frames(b: &[u8], side: usize, max: usize) -> Vec<Vec<u8>> {
+    let plain = decipher(b);
+    let (mut b, mut frames) = (&plain[..], Vec::new());
+    while let (true, Some((len, rest))) = (frames.len() < max, b.split_first_chunk::<4>()) {
+        let len = u32::from_be_bytes(*len) as usize;
+        let Some(frame) = rest.get(..len).and_then(|f| lzo_frame(f, side)) else { break };
+        frames.push(frame);
+        b = &rest[len..];
+    }
+    frames
+}
+
+/// Pictures of format 0x23, as large as the speaker's screen: 0 for LZO data or 1 for a JPEG, its
+/// length BE32 and itself.
+fn screen_frames(mut b: &[u8], w: usize, h: usize, max: usize) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    while let (true, Some((&[jpeg, l3, l2, l1, l0], rest))) = (frames.len() < max, b.split_first_chunk::<5>()) {
+        let len = u32::from_be_bytes([l3, l2, l1, l0]) as usize;
+        let Some(data) = rest.get(..len) else { break };
+        let frame = match jpeg {
+            0 => lzo(data, w * h * 3),
+            _ => image::load_from_memory_with_format(data, image::ImageFormat::Jpeg)
+                .ok()
+                .filter(|i| (i.width(), i.height()) == (w as u32, h as u32))
+                .map(|i| i.into_rgb8().into_raw()),
+        };
+        let Some(frame) = frame else { break };
+        frames.push(frame);
+        b = &rest[len..];
+    }
+    frames
+}
+
+/// Points in blocks of 16, each of them line by line.
+fn lzo_frame(b: &[u8], side: usize) -> Option<Vec<u8>> {
+    let points = lzo(b, side * side * 3)?;
+    let mut out = vec![0; points.len()];
+    let place = quarters(side / 16).flat_map(|(x, y)| quarters(16).map(move |(col, row)| (y * 16 + row) * side + x * 16 + col));
+    for (p, to) in points.chunks_exact(3).zip(place) {
+        out[to * 3..to * 3 + 3].copy_from_slice(p);
+    }
+    Some(out)
+}
+
+/// LZO1X data that unpacks to exactly `size` bytes.
+fn lzo(b: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(size);
+    let mut at = 0;
+    let mut byte = || {
+        at += 1;
+        b.get(at - 1).map(|v| *v as usize)
+    };
+    // a length that does not fit in its bits goes on in the next bytes
+    fn long(byte: &mut impl FnMut() -> Option<usize>, short: usize, base: usize) -> Option<usize> {
+        if short > 0 {
+            return Some(short);
+        }
+        let mut n = base;
+        loop {
+            match byte()? {
+                0 => n += 255,
+                v => return Some(n + v),
+            }
+        }
+    }
+    // how many bytes were copied as they are before this step: 0..=3, or 4 for a long run
+    let mut before = 0;
+    let mut op = byte()?;
+    if op > 17 {
+        let n = op - 17;
+        for _ in 0..n {
+            out.push(byte()? as u8);
+        }
+        before = n.min(4);
+        op = byte()?;
+    }
+    loop {
+        let (back, n, tail) = match op {
+            0..16 if before == 0 => {
+                for _ in 0..long(&mut byte, op, 15)? + 3 {
+                    out.push(byte()? as u8);
+                }
+                if out.len() > size {
+                    return None;
+                }
+                before = 4;
+                op = byte()?;
+                continue;
+            }
+            0..16 if before == 4 => (2049 + (op >> 2) + (byte()? << 2), 3, op),
+            0..16 => (1 + (op >> 2) + (byte()? << 2), 2, op),
+            16..32 => {
+                let n = long(&mut byte, op & 7, 7)? + 2;
+                let (low, high) = (byte()?, byte()?);
+                let back = ((op & 8) << 11) + (high << 6) + (low >> 2);
+                if back == 0 {
+                    return (out.len() == size).then_some(out); // the mark of the end
+                }
+                (back + 16384, n, low)
+            }
+            32..64 => {
+                let n = long(&mut byte, op & 31, 31)? + 2;
+                let (low, high) = (byte()?, byte()?);
+                (1 + (high << 6) + (low >> 2), n, low)
+            }
+            64..128 => (1 + ((op >> 2) & 7) + (byte()? << 3), 3 + ((op >> 5) & 1), op),
+            _ => (1 + ((op >> 2) & 7) + (byte()? << 3), 5 + ((op >> 5) & 3), op),
+        };
+        let from = out.len().checked_sub(back)?;
+        if out.len() + n > size {
+            return None;
+        }
+        for i in from..from + n {
+            out.push(out[i]);
+        }
+        before = tail & 3;
+        for _ in 0..before {
+            out.push(byte()? as u8);
+        }
+        op = byte()?;
+    }
 }
 
 fn quarters(n: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -528,6 +701,37 @@ mod tests {
         let a = media::load_bytes(&png, std::path::Path::new("a.png"), 99).unwrap();
         assert_eq!((a.frames.len(), a.average_delay()), (2, 100));
         assert_eq!(a.frames[1].get_pixel(63, 63).0, [40, 40, 40, 255]);
+    }
+
+    #[test]
+    fn lzo_data() {
+        // "abc", then 9 bytes from 3 back, the end
+        let b = [20, b'a', b'b', b'c', 0x20 | 7, 2 << 2, 0, 0x11, 0, 0];
+        assert_eq!(lzo(&b, 12).unwrap(), b"abcabcabcabc");
+        assert!(lzo(&b, 11).is_none() && lzo(&b, 13).is_none());
+        for n in 0..b.len() {
+            assert!(lzo(&b[..n], 12).is_none());
+        }
+        assert!(lzo(&[18, b'a', 0x27, 0xff, 0xff, 0x11, 0, 0], 10).is_none(), "from before the start");
+    }
+
+    /// `THUMBS=<folder>`: files of the service, written as PNG next to them.
+    #[test]
+    #[ignore]
+    fn real_files() {
+        for f in std::fs::read_dir(std::env::var("THUMBS").unwrap()).unwrap().map(|f| f.unwrap().path()) {
+            if f.extension().is_some_and(|e| e == "bin") {
+                let b = std::fs::read(&f).unwrap();
+                let w = Work::decode(&b, 99);
+                println!("{f:?} {:?}", w.as_ref().map(|(w, n)| (w.size, w.frames.len(), *n)));
+                if let Some((w, _)) = w {
+                    std::fs::write(f.with_extension("png"), w.png().unwrap()).unwrap();
+                }
+                for n in (0..b.len()).step_by(b.len() / 50 + 1) {
+                    let _ = Work::decode(&b[..n], 2);
+                }
+            }
+        }
     }
 
     #[test]

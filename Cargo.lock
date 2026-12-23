@@ -2888,6 +2888,7 @@ version = "1.0.2"
 dependencies = [
  "ab_glyph",
  "ashpd",
+ "aws-lc-rs",
  "chrono",
  "cpal",
  "dirs",
