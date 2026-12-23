@@ -202,7 +202,21 @@ fn wait_until(core: &CoreHandle, done: impl Fn(&minitoo::api::Snapshot, u64) -> 
         if s.quit || done(&s, start) {
             return;
         }
+        answer_windows();
         std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// The hidden windows of the event loop outlive ours. If they do not answer, Windows takes the app
+/// for hung and kills it at shutdown before it can hand over the speaker.
+fn answer_windows() {
+    #[cfg(windows)]
+    // SAFETY: `msg` outlives the call. Only messages sent directly are handled; the event loop
+    // takes the queued ones when the window opens again
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
     }
 }
 
