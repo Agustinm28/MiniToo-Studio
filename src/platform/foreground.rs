@@ -4,7 +4,7 @@
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindowVisible};
 use windows_sys::core::BOOL;
 
 /// `None` while nothing is in front, for example during a switch.
@@ -18,10 +18,12 @@ pub fn current() -> Option<String> {
 /// (program, minimized) of every window with a title.
 fn windows() -> Vec<(String, bool)> {
     unsafe extern "system" fn add(w: HWND, list: LPARAM) -> BOOL {
+        let mut title = [0u16; 2];
         // SAFETY: `list` is the vector below, alive during the call
         unsafe {
             if IsWindowVisible(w) != 0
-                && GetWindowTextLengthW(w) > 0
+                // GetWindowTextLengthW would wait for our own window's thread
+                && InternalGetWindowText(w, title.as_mut_ptr(), title.len() as i32) > 0
                 && let Some(p) = program(w)
             {
                 (*(list as *mut Vec<(String, bool)>)).push((p, IsIconic(w) != 0));
@@ -106,4 +108,33 @@ fn program_of(pid: u32) -> Option<String> {
         ok != 0
     };
     short_name(&String::from_utf16_lossy(&path[..if ok { len as usize } else { 0 }]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE};
+
+    /// Closing the app hung for ever: the listing waited for our own window, whose thread was
+    /// already waiting for the listing.
+    #[test]
+    fn a_busy_window_of_our_own_does_not_block_the_listing() {
+        let (class, title) = (windows_sys::core::w!("STATIC"), windows_sys::core::w!("busy"));
+        // SAFETY: a system class; the window is destroyed below by this same thread
+        let w = unsafe {
+            CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class, title, WS_POPUP | WS_VISIBLE, -5000, -5000, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null())
+        };
+        assert!(!w.is_null());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(with_windows()));
+        let list = rx.recv_timeout(std::time::Duration::from_secs(5)); // no messages handled meanwhile
+        // SAFETY: created above
+        unsafe { DestroyWindow(w) };
+        let own = program_of_this_test();
+        assert!(list.expect("the listing is stuck").contains(&own));
+    }
+
+    fn program_of_this_test() -> String {
+        std::env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().to_lowercase()
+    }
 }
