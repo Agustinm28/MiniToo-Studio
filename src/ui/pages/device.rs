@@ -163,6 +163,10 @@ fn sound_card(ui: &mut Ui, cx: &mut Cx, st: &mut State, min_h: f32) -> f32 {
                 tr!("device_page.sound.elsewhere")
             };
             w::hint_small(ui, &tr!("device_page.sound.now", output = now), 12.0);
+            if w::checkbox(ui, l.data_only, tr!("device_page.sound.data_only"), true).clicked() {
+                cx.send(Command::SetDataOnly(!l.data_only));
+            }
+            w::hint_small(ui, tr!("device_page.sound.data_only_hint"), 12.0);
             if l.fallback {
                 w::hint_small(ui, if l.usb { tr!("sound.fallback.usb") } else { tr!("sound.fallback.bluetooth") }, 12.0);
             }

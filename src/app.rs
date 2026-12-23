@@ -94,8 +94,8 @@ struct SoundRoute {
     /// checks left that enforce the choice. Windows picks an output of its own when one comes or
     /// goes; after that a change in its settings is respected until the next connection.
     settle: u8,
-    /// checks in a row without any link
-    missing: u8,
+    /// checks with the Bluetooth audio not as wanted; a few, so as not to fight the speaker
+    asks: u8,
     fallback: bool,
     /// the fallback is still to be announced on the speaker
     announce: bool,
@@ -103,6 +103,7 @@ struct SoundRoute {
 
 impl SoundRoute {
     const SETTLE: u8 = 3;
+    const ASKS: u8 = 6;
 }
 
 pub enum Msg {
@@ -1156,6 +1157,16 @@ impl Controller {
         }
     }
 
+    /// The links as they are, with what the user chose.
+    fn sound_view(&self) -> crate::api::SoundLinks {
+        crate::api::SoundLinks {
+            fallback: self.sound_route.fallback,
+            choice: self.sound_route.usb,
+            data_only: self.settings.bool("device/dataOnly", false),
+            ..self.sound_links
+        }
+    }
+
     /// Connects the speaker as audio, or takes it off.
     fn connect_audio(&mut self, on: bool) {
         if !self.bluez_found {
@@ -1185,7 +1196,7 @@ impl Controller {
                     LinkState::Connected => Conn::Connected,
                 };
                 if s == LinkState::Connected {
-                    if std::mem::take(&mut self.audio_want) {
+                    if std::mem::take(&mut self.audio_want) && !self.sound_view().cable_only() {
                         self.connect_audio(true);
                     }
                     self.game = false;
@@ -1842,7 +1853,7 @@ impl Controller {
             "dimmer" => self.command(Command::SetBrightness(self.brightness_now().saturating_sub(10).max(5))),
             _ => {
                 let to_usb = !self.sound_links.on_usb;
-                let there = if to_usb { self.sound_links.usb } else { self.sound_links.bluetooth };
+                let there = if to_usb { self.sound_links.usb } else { self.sound_links.bluetooth || self.sound_route.usb.is_some() };
                 if there {
                     self.switch_sound(to_usb);
                 }
@@ -2525,6 +2536,31 @@ impl Controller {
         if l.usb && !before.usb {
             self.settings.set_bool("device/usbSeen", true);
         }
+        let released = self.settings.bool("device/audioReleased", false);
+        let wanted = self.sound_view().bluetooth_wanted(released);
+        if l.usb != before.usb || changed && wanted == Some(true) {
+            self.sound_route.asks = 0;
+        }
+        if released && l.bluetooth && wanted.is_none() {
+            self.settings.set_bool("device/audioReleased", false);
+        }
+        if let Some(on) = wanted.filter(|_| self.conn == Conn::Connected && self.sound_route.asks < SoundRoute::ASKS) {
+            self.sound_route.asks += 1;
+            // not at once: plugging the cable in or out leaves a moment without links
+            if self.sound_route.asks.is_multiple_of(2) {
+                if !on {
+                    self.settings.set_bool("device/audioReleased", true);
+                    if l.on_bluetooth {
+                        self.sound_route.keep.settle = 0;
+                        self.play_over(true); // the sound stays on the speaker
+                    }
+                    let (mac, tx) = (self.mac.clone(), self.tx.clone());
+                    self.rt.spawn_blocking(move || tx.send(Msg::AudioConnect(false, bluez::windows::allow_audio(&mac, false).map(drop))));
+                } else {
+                    self.connect_audio(true);
+                }
+            }
+        }
         let Some(usb) = self.sound_route.usb else {
             let back = self.sound_route.keep.check(&before, &l, default, SoundRoute::SETTLE);
             if let Some(id) = back.filter(|id| crate::platform::win_audio::is_connected(id)) {
@@ -2538,20 +2574,8 @@ impl Controller {
         let Some((over_usb, fallback)) = l.pick(usb) else {
             self.sound_route.fallback = false;
             self.sound_route.announce = false;
-            self.sound_route.missing = self.sound_route.missing.saturating_add(1);
-            // the cable was pulled: ask for the Bluetooth audio a few times, but not at once, as
-            // plugging it in also leaves a moment without links
-            if self.conn == Conn::Connected && (2..=6).contains(&self.sound_route.missing) {
-                let mac = self.mac.clone();
-                self.rt.spawn_blocking(move || {
-                    if let Err(e) = bluez::windows::connect_audio(&mac, true) {
-                        log::debug!("connect audio: {e}");
-                    }
-                });
-            }
             return;
         };
-        self.sound_route.missing = 0;
         if fallback != self.sound_route.fallback {
             self.sound_route.fallback = fallback;
             self.sound_route.announce = fallback;
@@ -2562,7 +2586,9 @@ impl Controller {
                 self.play_over(over_usb);
             }
         }
-        if self.sound_route.announce && self.conn == Conn::Connected {
+        // the Bluetooth audio may still come
+        let trying = wanted == Some(true) && self.sound_route.asks < SoundRoute::ASKS;
+        if self.sound_route.announce && !trying && self.conn == Conn::Connected {
             self.sound_route.announce = false;
             let (title, text) = if over_usb {
                 (tr!("sound.fallback.usb_title"), tr!("sound.fallback.usb"))
@@ -3442,6 +3468,7 @@ impl Controller {
             Command::Connect(on) => {
                 let audio = self.settings.bool("device/buttonAudio", true);
                 self.audio_want = on && audio;
+                self.sound_route.asks = 0;
                 if on {
                     self.add_log(tr!("log.connecting", mac = self.mac));
                     self.worker.set_want_connected(true);
@@ -3828,6 +3855,10 @@ impl Controller {
                 self.agents_view = v;
                 self.settings.set_string("claude/agentsView", v.id());
                 self.start_timer(TimerKind::ClaudeApply, 250);
+            }
+            Command::SetDataOnly(v) => {
+                self.settings.set_bool("device/dataOnly", v);
+                self.sound_route.asks = 0;
             }
             Command::SetSoundOutput(v) => {
                 self.set_sound_output(v);
@@ -4238,7 +4269,7 @@ impl Controller {
                 busy: self.inflight > 0,
                 battery: self.battery,
                 audio_connected: self.audio_connected,
-                sound_links: crate::api::SoundLinks { fallback: self.sound_route.fallback, choice: self.sound_route.usb, ..self.sound_links },
+                sound_links: self.sound_view(),
                 screen_on: self.device_info.get("screenOn").and_then(|v| v.as_bool()).unwrap_or(true),
                 brightness: self.brightness_now(),
                 volume: self.speaker_volume(),

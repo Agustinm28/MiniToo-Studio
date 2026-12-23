@@ -281,6 +281,8 @@ pub struct SoundLinks {
     pub fallback: bool,
     /// the user's choice: USB, or else Bluetooth; `None` keeps the output Windows had
     pub choice: Option<bool>,
+    /// with the cable in, Bluetooth is for the data only
+    pub data_only: bool,
 }
 
 /// Keeps the output of Windows when the speaker connects: Windows itself moves the sound to an
@@ -309,6 +311,21 @@ impl KeepOutput {
 }
 
 impl SoundLinks {
+    /// The cable is enough: the Bluetooth audio is not wanted.
+    pub fn cable_only(&self) -> bool {
+        self.data_only && self.usb && self.choice != Some(false)
+    }
+
+    /// Whether the Bluetooth audio is to be connected or taken off; `None` leaves it as it is.
+    /// `released`: the app took it off before.
+    pub fn bluetooth_wanted(&self, released: bool) -> Option<bool> {
+        if self.bluetooth {
+            return self.cable_only().then_some(false);
+        }
+        let missing = if self.usb { self.choice == Some(false) || released && !self.data_only } else { self.choice.is_some() || released };
+        missing.then_some(true)
+    }
+
     /// The link to use when `usb` (or else Bluetooth) is chosen: `(over USB, is a fallback)`.
     pub fn pick(&self, usb: bool) -> Option<(bool, bool)> {
         match (self.usb, self.bluetooth) {
@@ -336,6 +353,22 @@ mod sound_links_tests {
         assert_eq!(k.check(&off, &on, id("speaker"), 3), None, "the user moved it later");
         assert_eq!(k.check(&on, &none, id("headset"), 3), None, "the speaker left");
         assert_eq!(k.check(&none, &on, id("speaker"), 3), id("headset"));
+    }
+
+    #[test]
+    fn bluetooth_only_for_the_data() {
+        let l = |usb, bluetooth, choice, data_only| SoundLinks { usb, bluetooth, choice, data_only, ..Default::default() };
+        for choice in [None, Some(true)] {
+            assert_eq!(l(true, true, choice, true).bluetooth_wanted(false), Some(false), "the cable is in");
+            assert_eq!(l(true, false, choice, true).bluetooth_wanted(true), None, "and it stays off");
+            assert_eq!(l(false, false, choice, true).bluetooth_wanted(true), Some(true), "the cable is out");
+            assert_eq!(l(true, false, choice, false).bluetooth_wanted(true), Some(true), "the option was turned off");
+            assert_eq!(l(true, true, choice, false).bluetooth_wanted(false), None);
+            assert_eq!(l(false, true, choice, true).bluetooth_wanted(false), None);
+        }
+        assert_eq!(l(true, false, Some(false), true).bluetooth_wanted(false), Some(true), "Bluetooth was chosen");
+        assert_eq!(l(true, true, Some(false), true).bluetooth_wanted(false), None);
+        assert_eq!(l(false, false, None, true).bluetooth_wanted(false), None, "the user took it off");
     }
 
     #[test]
@@ -971,6 +1004,8 @@ pub enum Command {
     /// all sound of the computer to the speaker: over USB (`true`) or Bluetooth (Windows)
     /// where the sound goes when the speaker connects, see `SoundLinks::choice`
     SetSoundOutput(Option<bool>),
+    /// see `SoundLinks::data_only`
+    SetDataOnly(bool),
     /// choose this state's sound (and play it)
     PickSound(ClaudeState, String),
     /// play a sound without choosing it

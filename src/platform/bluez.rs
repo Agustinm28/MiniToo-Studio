@@ -90,8 +90,8 @@ pub mod windows {
     use super::BatteryInfo;
     use crate::platform::win_audio;
     use windows_sys::Win32::Devices::Bluetooth::{
-        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
-        BluetoothGetDeviceInfo,
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_SERVICE_DISABLE, BLUETOOTH_SERVICE_ENABLE, BluetoothEnumerateInstalledServices,
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice, BluetoothGetDeviceInfo, BluetoothSetServiceState,
     };
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW,
@@ -103,8 +103,10 @@ pub mod windows {
     /// Battery level of a hands-free device, as the Bluetooth settings show it (a byte, %).
     const BATTERY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5), pid: 2 };
 
-    /// The device Windows knows under this MAC: `(name, paired)`.
-    fn known(mac: &str) -> Option<(String, bool)> {
+    /// `AudioSinkServiceClass_UUID`: the speaker as a stereo output.
+    const AUDIO_SINK: GUID = GUID::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
+
+    fn info(mac: &str) -> Option<BLUETOOTH_DEVICE_INFO> {
         let bytes = crate::transport::parse_mac(mac)?;
         let mut info = BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
         info.Address.Anonymous.ullLong = bytes.iter().fold(0, |a, b| (a << 8) | *b as u64);
@@ -112,6 +114,12 @@ pub mod windows {
         if unsafe { BluetoothGetDeviceInfo(std::ptr::null_mut(), &mut info) } != 0 {
             return None;
         }
+        Some(info)
+    }
+
+    /// The device Windows knows under this MAC: `(name, paired)`.
+    fn known(mac: &str) -> Option<(String, bool)> {
+        let info = info(mac)?;
         let len = info.szName.iter().position(|&c| c == 0).unwrap_or(info.szName.len());
         Some((String::from_utf16_lossy(&info.szName[..len]), info.fAuthenticated != 0 || info.fRemembered != 0))
     }
@@ -157,7 +165,30 @@ pub mod windows {
         BatteryInfo { percent: battery(mac), audio_connected: win_audio::connected(&name) || win_audio::connected(win_audio::USB_NAME), found: paired }
     }
 
+    /// Allows the Bluetooth audio of the speaker, or not. Only disconnecting it is of no use while
+    /// the data link is wanted: the speaker drops both, and brings the audio back with the data.
+    /// `false`: it was so already.
+    pub fn allow_audio(mac: &str, on: bool) -> Result<bool, String> {
+        let info = info(mac).ok_or_else(|| crate::tr!("bluez.no_audio_device").to_string())?;
+        let mut services = [GUID::from_u128(0); 32];
+        let mut count = services.len() as u32;
+        // SAFETY: `info` was filled by Windows, `count` is the size of the list
+        let listed = unsafe { BluetoothEnumerateInstalledServices(std::ptr::null_mut(), &info, &mut count, services.as_mut_ptr()) } == 0;
+        let same = |g: &GUID| (g.data1, g.data2, g.data3, g.data4) == (AUDIO_SINK.data1, AUDIO_SINK.data2, AUDIO_SINK.data3, AUDIO_SINK.data4);
+        if listed && services[..count as usize].iter().any(same) == on {
+            return Ok(false);
+        }
+        // SAFETY: as above; no radio means any
+        match unsafe { BluetoothSetServiceState(std::ptr::null_mut(), &info, &AUDIO_SINK, if on { BLUETOOTH_SERVICE_ENABLE } else { BLUETOOTH_SERVICE_DISABLE }) } {
+            0 => Ok(true),
+            code => Err(std::io::Error::from_raw_os_error(code as i32).to_string()),
+        }
+    }
+
     pub fn connect_audio(mac: &str, on: bool) -> Result<(), String> {
+        if on && allow_audio(mac, true)? {
+            return Ok(()); // Windows connects it by itself
+        }
         let name = device_name(mac).unwrap_or_default();
         match win_audio::connect(&name, on) {
             Ok(true) => Ok(()),
@@ -213,6 +244,20 @@ pub mod windows {
 
     #[cfg(test)]
     mod tests {
+        /// Needs the speaker: `MINITOO_MAC`; leaves its audio as `MINITOO_AUDIO` says, "on" or "off".
+        #[test]
+        #[ignore]
+        fn allows_the_audio_or_not() {
+            let mac = std::env::var("MINITOO_MAC").unwrap();
+            let last = std::env::var("MINITOO_AUDIO").unwrap() == "on";
+            super::allow_audio(&mac, last).unwrap();
+            for on in [!last, last] {
+                assert_eq!(super::allow_audio(&mac, on), Ok(true));
+                assert_eq!(super::allow_audio(&mac, on), Ok(false), "it was so already");
+                std::thread::sleep(std::time::Duration::from_secs(8));
+            }
+        }
+
         #[test]
         fn mac_round_trip() {
             let mac = super::mac_string(0xB121_8105_E265);
