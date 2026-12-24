@@ -3,7 +3,7 @@
 
 use super::{area, city};
 use crate::api::{Builtin, GAME_KEYS, SYSTEM_EVENTS, VOLUME_MAX, is_leaving, AppRule, Until, Command, DisplayMode, ModeInfo};
-use crate::live::{STUDIO, AtmosphereView, ClaudeStatsView, ClockView, GithubView, LyricsView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RunState, ScoreView, TimerView, VisualizerView, WaterView, dice, nowplaying, tools, water};
+use crate::live::{STUDIO, AtmosphereView, ClaudeStatsView, ClockView, GithubView, LyricsView, ModeCommand, ModeView, NowPlayingView, PomodoroView, RetroView, RunState, ScoreView, TimerView, VisualizerView, WaterView, dice, nowplaying, tools, water};
 use crate::ui::Cx;
 use crate::ui::device_panel::Debounce;
 use crate::ui::pixel::{self, PixStyle};
@@ -59,6 +59,12 @@ pub fn icon_of(id: &str) -> &'static str {
         "clock" | "stopwatch" | "countdown" => "clock",
         "weather" => "sun",
         "atmosphere" => "moon",
+        "terminal" => "terminal",
+        "shelter" => "shelter",
+        "neon" => "city",
+        "bonfire" => "flame",
+        "codec" => "radio",
+        "inventory" => "case",
         "window" => "window",
         "blocks" => "blocks",
         "aquarium" => "fish",
@@ -313,7 +319,7 @@ fn mode_card(ui: &mut Ui, cx: &mut Cx, m: &ModeInfo) {
             let (rect, _) = ui.allocate_exact_size(vec2(if two_cols { fs.x } else { width }, fs.y), Sense::hover());
             let glass = w::paint_screen_frame(ui.painter(), pos2(rect.center().x - fs.x / 2.0, rect.top()), factor, on_device, false);
             let playing = match &m.view {
-                ModeView::Atmosphere(AtmosphereView { anim, .. }) | ModeView::NowPlaying(NowPlayingView { anim, .. }) | ModeView::Loop(anim) => textures::anim_frame(ui.ctx(), anim).map(|(_, f)| f),
+                ModeView::Atmosphere(AtmosphereView { anim, .. }) | ModeView::NowPlaying(NowPlayingView { anim, .. }) | ModeView::Loop(anim) | ModeView::Retro(RetroView { anim, .. }) => textures::anim_frame(ui.ctx(), anim).map(|(_, f)| f),
                 _ => None,
             };
             if let Some(f) = playing.or(m.frame.as_ref()) {
@@ -671,6 +677,27 @@ fn visualizer_settings(ui: &mut Ui, cx: &mut Cx, v: &VisualizerView) {
         tr!("modes.visualizer.hint"),
         11.0,
     );
+}
+
+/// Colour and effects of the faces like old games.
+fn retro_settings(ui: &mut Ui, cx: &mut Cx, id: &str, v: &RetroView) {
+    use crate::live::retro::{COLORS, EFFECTS};
+    w::text(ui, tr!("modes.retro.color"), w::font(13.0), pal().text);
+    let first = !v.own as usize;
+    let keys = COLORS.iter().enumerate().skip(first).map(|(i, s)| Key::new(tr!(*s)).accent(i == v.color).checked(i == v.color)).collect();
+    if let Some(i) = w::flow_keys(ui, None, keys, 6.0) {
+        send_mode(cx, id, ModeCommand::RetroColor(i + first));
+    }
+    w::text(ui, tr!("modes.retro.effects"), w::font(13.0), pal().text);
+    for (i, s) in EFFECTS.iter().enumerate() {
+        if w::checkbox(ui, v.effects[i], tr!(*s), true).clicked() {
+            send_mode(cx, id, ModeCommand::RetroEffect(i, !v.effects[i]));
+        }
+    }
+    if v.weather && let Some(c) = city::view(cx) {
+        city::line(ui, cx, &c);
+    }
+    w::hint_small(ui, tr!("modes.retro.hint"), 11.0);
 }
 
 fn claudestats_settings(ui: &mut Ui, cx: &mut Cx, v: &ClaudeStatsView, status: &str) {
@@ -1082,6 +1109,7 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
                 }
                 w::hint_small(ui, tr!("modes.atmosphere.hint"), 11.0);
             }
+            (ModeView::Retro(v), id) => retro_settings(ui, cx, id, v),
             (ModeView::NowPlaying(v), id) => player_settings(ui, cx, id, v),
             (ModeView::Water(v), _) => water_settings(ui, cx, v),
             (_, "dice") => dice_settings(ui, cx),

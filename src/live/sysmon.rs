@@ -75,6 +75,11 @@ impl Sensors {
         });
     }
 
+    /// The message is a reading.
+    pub fn owns(msg: &ModeMsg) -> bool {
+        msg.is::<SampleMsg>()
+    }
+
     pub fn take(&mut self, msg: ModeMsg) -> Option<Reading> {
         let SampleMsg { sampler, reading } = *msg.downcast::<SampleMsg>().ok()?;
         self.0 = Some(sampler);

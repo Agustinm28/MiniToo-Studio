@@ -198,7 +198,7 @@ pub struct Window {
 impl Window {
     fn update(&mut self, cx: &mut ModeCx) {
         let city = saved_city(cx.settings);
-        let new = look(cx.now(), city.as_ref(), self.weather.code().unwrap_or(0));
+        let new = look(cx.now(), city.as_ref(), self.weather.now().map_or(0, |w| w.code));
         if self.look != Some(new) {
             self.look = Some(new);
             let frames = (0..N).map(|t| draw(new, t).frame()).collect();

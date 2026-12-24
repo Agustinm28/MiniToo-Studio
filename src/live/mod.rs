@@ -22,6 +22,7 @@ pub mod lyrics;
 pub mod nowplaying;
 pub mod pet;
 pub mod pomodoro;
+pub mod retro;
 #[cfg(windows)]
 pub mod smtc;
 pub mod sysmon;
@@ -42,7 +43,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The modes that only inform, on the Studio tab. They take turns in the rotation.
-pub const STUDIO: [&str; 9] = ["clock", "weather", "window", "blocks", "aquarium", "atmosphere", "sysmon", "github", "claudestats"];
+pub const STUDIO: [&str; 15] = ["clock", "weather", "terminal", "shelter", "neon", "bonfire", "codec", "inventory", "window", "blocks", "aquarium", "atmosphere", "sysmon", "github", "claudestats"];
 
 pub type ModeMsg = Box<dyn Any + Send>;
 
@@ -392,6 +393,19 @@ pub struct AtmosphereView {
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
+pub struct RetroView {
+    pub anim: Anim,
+    /// index into [`retro::COLORS`]
+    pub color: usize,
+    /// the face has colours of its own, the first of them
+    pub own: bool,
+    /// which of [`retro::EFFECTS`] are on
+    pub effects: [bool; retro::EFFECTS.len()],
+    /// it shows the weather of the city of the clock
+    pub weather: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
 pub enum ModeView {
     #[default]
     None,
@@ -399,6 +413,7 @@ pub enum ModeView {
     /// its city is the one of the clock
     Weather,
     Atmosphere(AtmosphereView),
+    Retro(RetroView),
     /// a loop and nothing to choose
     Loop(Anim),
     Water(WaterView),
@@ -450,6 +465,9 @@ pub enum ModeCommand {
     GithubClearToken,
     VisualizerStyle(i64),
     AtmosphereScene(usize),
+    RetroColor(usize),
+    /// which, on
+    RetroEffect(usize, bool),
     ClaudeStatsStyle(i64),
     /// part, shown
     SysmonShow(String, bool),
@@ -485,7 +503,7 @@ pub struct ModeHost {
 
 impl ModeHost {
     pub fn new(services: Services) -> Self {
-        let modes: Vec<Box<dyn LiveMode>> = vec![
+        let mut modes: Vec<Box<dyn LiveMode>> = vec![
             Box::new(clock::Clock::new()),
             Box::<forecast::Forecast>::default(),
             Box::new(sysmon::SystemMonitor::new()),
@@ -507,6 +525,8 @@ impl ModeHost {
             Box::new(github::Github::new()),
             Box::new(visualizer::Visualizer::new()),
         ];
+        // after the clock and the weather
+        modes.splice(2..2, retro::Retro::all());
         let slots = modes
             .into_iter()
             .map(|mode| ModeSlot { mode, refs: 0, epoch: 1, frame: None, revision: 0, status: String::new() })

@@ -128,7 +128,7 @@ fn rain(t: usize) -> Picture {
 }
 
 /// Smooth noise from 0 to 1 that repeats every 8 units of `y`.
-fn noise(x: f32, y: f32, seed: usize) -> f32 {
+pub(super) fn noise(x: f32, y: f32, seed: usize) -> f32 {
     let (cx, cy) = (x.floor(), y.floor());
     let ease = |f: f32| f * f * (3.0 - 2.0 * f);
     let (fx, fy) = (ease(x - cx), ease(y - cy));

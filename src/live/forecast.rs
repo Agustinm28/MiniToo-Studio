@@ -52,9 +52,8 @@ pub fn parse_days(v: &serde_json::Value) -> Vec<Day> {
 }
 
 impl Forecast {
-    /// WMO code of the weather now.
-    pub(super) fn code(&self) -> Option<i64> {
-        self.data.as_ref().map(|d| d.0.code)
+    pub(super) fn now(&self) -> Option<&Weather> {
+        self.data.as_ref().map(|d| &d.0)
     }
 
     fn fetch(&mut self, cx: &mut ModeCx) {
