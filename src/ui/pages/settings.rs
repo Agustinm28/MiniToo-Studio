@@ -383,5 +383,6 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             }
             cli_hint(ui);
         });
+        w::hint_small(ui, &tr!("settings.version", version = env!("MINITOO_VERSION")), 11.0);
     });
 }

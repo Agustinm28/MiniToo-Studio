@@ -69,6 +69,7 @@ settings.group.app = Aplicación
 settings.close_to_tray = Minimizar a la bandeja al cerrar la ventana
 settings.start_hidden = Iniciar minimizado en la bandeja
 settings.autostart = Iniciar con Windows (minimizado en la bandeja)
+settings.version = Versión {version}
 settings.cli.prefix = "Línea de comandos: "
 settings.cli.send = --send archivo.gif [--fit crop|fit|stretch]
 settings.cli.debug = " (registro y diagnóstico del protocolo)."

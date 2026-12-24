@@ -78,6 +78,7 @@ settings.group.app = Application
 settings.close_to_tray = Minimize to tray when the window is closed
 settings.start_hidden = Start minimized to tray
 settings.autostart = Start with Windows (minimized to tray)
+settings.version = Version {version}
 settings.cli.prefix = "Command line: "
 settings.cli.send = --send file.gif [--fit crop|fit|stretch]
 settings.cli.debug = " (log and protocol diagnostics)."

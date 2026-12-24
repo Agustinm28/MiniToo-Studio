@@ -73,6 +73,7 @@ settings.group.app = Приложение
 settings.close_to_tray = Сворачивать в трей при закрытии окна
 settings.start_hidden = Запускаться свёрнутым в трей
 settings.autostart = Запускаться вместе с Windows (свёрнутым в трей)
+settings.version = Версия {version}
 settings.cli.prefix = "Командная строка: "
 settings.cli.send = --send файл.gif [--fit crop|fit|stretch]
 settings.cli.debug = " (журнал и диагностика протокола)."
