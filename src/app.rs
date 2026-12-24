@@ -52,6 +52,8 @@ pub enum TimerKind {
     Night,
     /// the speaker put a screen of its own over ours
     Redraw,
+    /// the speaker is new on the link, see `Controller::settle`
+    Settle,
     SourceAsk,
     /// whether the USB audio came after it was asked for
     #[cfg(windows)]
@@ -63,6 +65,12 @@ pub enum TimerKind {
     #[cfg(windows)]
     Foreground,
 }
+
+/// Looks at a speaker new on the link, one every two seconds. One that was just turned on
+/// takes our volume and picture and then, still starting, goes back to its own.
+const SETTLE: u8 = 8;
+/// How often its volume is put right meanwhile; more would fight a hand on its buttons.
+const SETTLE_FIXES: u8 = 3;
 
 /// Work mode (`0x13`) of the speaker while it plays white noise.
 const WORK_NOISE: i64 = 14;
@@ -335,6 +343,11 @@ pub struct Controller {
     system_rules: Vec<AppRule>,
     /// what the "start" or "wake" rule asks for once the speaker is connected; until when
     arrival: Option<(RuleSettings, Option<Instant>)>,
+    /// looks and corrections left, see `SETTLE`
+    settle: u8,
+    settle_fixes: u8,
+    /// what was on the speaker when the app quit (as in `live/lastShown`), until it is connected
+    start_show: Option<String>,
     locked: bool,
     asleep: bool,
     /// Windows waits for this to be dropped before it ends the session
@@ -619,6 +632,9 @@ impl Controller {
             night_off: settings.bool("night/screenOff", false),
             system_rules: settings.list("live/systemRules").iter().filter_map(|r| AppRule::parse(r)).collect(),
             arrival: None,
+            settle: 0,
+            settle_fixes: 0,
+            start_show: None,
             locked: false,
             asleep: false,
             session_end: None,
@@ -773,7 +789,7 @@ impl Controller {
         let view = self.system_rule("start").filter(|r| r.mode != AppRule::KEEP_VIEW);
         if let Some(rule) = view {
             match rule.image() {
-                Some(id) => self.gallery_send(id),
+                Some(_) => self.start_show = Some(rule.mode),
                 None => self.show_live(&rule.mode),
             }
         } else if self.settings.bool("live/rotationOnStart", false) && self.rotation.count() > 0 {
@@ -781,6 +797,8 @@ impl Controller {
             self.apply_rotation(fx);
         } else if !live.is_empty() {
             self.show_live(&live);
+        } else {
+            self.start_show = self.settings.opt_string("live/lastShown");
         }
     }
 
@@ -1044,6 +1062,7 @@ impl Controller {
                 self.start_timer(TimerKind::Volume, 1000);
             }
             TimerKind::Redraw => self.restore_content(),
+            TimerKind::Settle => self.settle_look(),
             TimerKind::Weather => self.send_weather(),
             TimerKind::SourceAsk => {
                 #[cfg(windows)]
@@ -1206,10 +1225,9 @@ impl Controller {
                     }
                     self.game = false;
                     self.sound_route.settle = SoundRoute::SETTLE;
-                    // once the speaker tells its volume, that of the rules is set (or given back) again
                     self.device_info.remove("volume");
-                    self.rule_want.volume = Some(u8::MAX);
                     self.arrive();
+                    self.settle();
                     // the speaker starts on Bluetooth even with the cable in
                     #[cfg(windows)]
                     {
@@ -1351,6 +1369,66 @@ impl Controller {
         })
     }
 
+    /// The volume the speaker should have: that of the rule in force, or the last one it had.
+    fn volume_wanted(&self) -> Option<u8> {
+        let last = self.settings.int_in("device/volume", -1, -1, VOLUME_MAX as i64);
+        self.rule_want.volume.or(u8::try_from(last).ok())
+    }
+
+    /// Keeps the volume for the next connection, unless a rule set it.
+    fn keep_volume(&mut self, v: u8) {
+        // a speaker muted for a moment should not come back silent
+        if v > 0 && self.rule_want.volume.is_none() && self.settings.int("device/volume", -1) != v as i64 {
+            self.settings.set_int("device/volume", v as i64);
+        }
+    }
+
+    /// Gives a speaker new on the link its volume and picture, and sees that they stay.
+    fn settle(&mut self) {
+        self.settle = SETTLE;
+        self.settle_fixes = SETTLE_FIXES;
+        if let Some(v) = self.volume_wanted() {
+            self.set_volume(v);
+        }
+        self.start_timer(TimerKind::Settle, 3000);
+    }
+
+    fn settle_look(&mut self) {
+        if self.settle == 0 || self.conn != Conn::Connected {
+            return;
+        }
+        if self.settle == SETTLE && !self.game && !self.noise.on {
+            match self.start_show.take() {
+                Some(what) => self.show_again(&what),
+                None => self.restore_content(),
+            }
+        }
+        self.settle -= 1;
+        match (self.volume_wanted(), self.speaker_volume()) {
+            (Some(want), Some(now)) if want != now && self.settle_fixes > 0 => {
+                self.settle_fixes -= 1;
+                self.set_volume(want);
+            }
+            _ => self.command_bytes(0x09, vec![]),
+        }
+        if self.settle > 0 {
+            self.start_timer(TimerKind::Settle, 2000);
+        }
+    }
+
+    /// `image:` and a gallery id, or `face:` and the number and name of a face of the store.
+    fn show_again(&mut self, what: &str) {
+        if let Some(id) = what.strip_prefix("image:") {
+            self.gallery_send(id);
+        } else if let Some((id, name)) = what.strip_prefix("face:").and_then(|f| f.split_once(' '))
+            && let Ok(id) = id.parse()
+        {
+            self.watchface = Some((id, name.to_string(), None));
+            self.watchface_tried = false;
+            self.restore_content();
+        }
+    }
+
     fn set_volume(&mut self, v: u8) {
         let v = v.min(VOLUME_MAX);
         self.volume_asked = v;
@@ -1395,21 +1473,13 @@ impl Controller {
         }
         let old = std::mem::replace(&mut self.rule_want, want);
         if want.volume != old.volume {
-            // kept in the settings: the app may quit while a rule is in force
-            let before = self.settings.int_in("live/volumeBefore", -1, -1, VOLUME_MAX as i64);
-            let ours = self.settings.int_in("live/volumeSet", -1, -1, VOLUME_MAX as i64) == volume;
-            let original = if before >= 0 && ours { before } else { volume };
-            match want.volume {
-                Some(v) => {
-                    self.settings.set_int("live/volumeBefore", original);
-                    self.settings.set_int("live/volumeSet", v as i64);
-                    self.set_volume(v);
-                }
-                None => {
-                    self.settings.set_int("live/volumeBefore", -1);
-                    self.settings.set_int("live/volumeSet", -1);
-                    if original != volume {
-                        self.set_volume(original as u8);
+            match (want.volume, old.volume) {
+                (Some(v), _) => self.set_volume(v),
+                // changed by hand meanwhile
+                (None, Some(ours)) if i64::from(ours) != volume && self.settle == 0 => self.keep_volume(volume as u8),
+                (None, _) => {
+                    if let Some(v) = self.volume_wanted() {
+                        self.set_volume(v);
                     }
                 }
             }
@@ -1472,6 +1542,11 @@ impl Controller {
                     self.volume_asked = VOLUME_MAX; // moved on the speaker: its next 15 is the top
                 }
                 self.set_info("volume", told);
+                if self.settle == 0 && !self.asleep
+                    && let Some(v) = self.speaker_volume()
+                {
+                    self.keep_volume(v);
+                }
             }
             0x0b => self.set_info("playing", json!(byte(0) == 1)),
             0x13 => {
@@ -1695,10 +1770,7 @@ impl Controller {
             self.screen_sent = !on; // the speaker may differ from what we last sent
         }
         if let Some(v) = set.volume {
-            // nothing to give back from before
-            self.settings.set_int("live/volumeBefore", -1);
-            self.settings.set_int("live/volumeSet", -1);
-            self.set_volume(v);
+            self.settings.set_int("device/volume", v as i64); // `settle` sets it
         }
     }
 
@@ -1744,6 +1816,7 @@ impl Controller {
                 self.arrival = arrival;
                 if self.conn == Conn::Connected {
                     self.arrive();
+                    self.settle();
                     self.apply_brightness();
                     self.arrival = arrival;
                 }
@@ -2036,6 +2109,8 @@ impl Controller {
 
     fn set_mode(&mut self, m: DisplayMode) {
         self.watchface = None;
+        self.start_show = None;
+        self.keep_shown("");
         if m != DisplayMode::Live {
             if self.rotation.stop() {
                 self.settings.set_bool("live/rotationOnStart", false);
@@ -2063,6 +2138,13 @@ impl Controller {
             self.shown_face = None;
             self.variant_state = None;
             self.stop_timer(TimerKind::Scene);
+        }
+    }
+
+    /// What [`Self::show_again`] shows when the app starts next.
+    fn keep_shown(&mut self, what: &str) {
+        if self.settings.string("live/lastShown", "") != what {
+            self.settings.set_string("live/lastShown", what);
         }
     }
 
@@ -2671,10 +2753,14 @@ impl Controller {
         self.interrupted = false;
         self.last_manual = Some(Content::new(frames.clone(), speed));
         self.set_mode(DisplayMode::Image);
+        self.keep_shown(&format!("image:{id}"));
         let name = self.gallery.entry(&id).map(|e| e.name.clone()).unwrap_or_default();
         self.add_log(trn!("log.sending", frames.len(), name = name));
-        let level = self.zstd_level();
-        self.submit(frames, speed, level, ColorDepth::Full, false);
+        // what covers it gives it the screen when it ends
+        if !self.covered() {
+            let level = self.zstd_level();
+            self.submit(frames, speed, level, ColorDepth::Full, false);
+        }
         self.gallery.mark_sent(&id);
         self.image = Some(id);
         self.gallery_changed = true;
@@ -2942,6 +3028,7 @@ impl Controller {
         self.set_streaming(false);
         self.interrupted = false;
         self.set_mode(DisplayMode::Idle);
+        self.keep_shown(&format!("face:{id} {}", face.1));
         self.watchface = Some(face);
         self.watchface_tried = false;
         self.restore_content();
@@ -2988,6 +3075,7 @@ impl Controller {
         self.set_streaming(false);
         self.interrupted = false;
         self.set_mode(DisplayMode::Idle);
+        self.keep_shown(&format!("image:{entry}"));
         self.watchface = Some((ownface::id(slot), name, self.gallery.thumb(entry)));
         self.watchface_tried = false;
         self.gallery.mark_sent(entry);
@@ -3503,6 +3591,8 @@ impl Controller {
                 }
             }
             Command::SetVolume(v) => {
+                self.settle = 0; // the user's hand from here on
+                self.keep_volume(v);
                 self.set_volume(v);
                 self.show_volume();
             }
@@ -3515,7 +3605,10 @@ impl Controller {
             }
             Command::SetWindowsVolume(_v) => {
                 #[cfg(windows)]
-                self.set_windows_volume(_v.min(100) as f32 / 100.0);
+                {
+                    self.settle = 0;
+                    self.set_windows_volume(_v.min(100) as f32 / 100.0);
+                }
             }
             Command::PlayPause => {
                 let playing = self.device_info.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -4401,5 +4494,71 @@ pub fn mode_id(m: DisplayMode) -> &'static str {
         DisplayMode::Screen => "screen",
         DisplayMode::Live => "live",
         DisplayMode::Claude => "claude",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected(settings: Settings, rt: &tokio::runtime::Runtime) -> Controller {
+        let opts = StartOptions { connect: false, image: None, debug: false, with_tray: false, screenshot: false };
+        let (mut c, _, _) = Controller::new(rt.handle().clone(), settings, opts);
+        c.arrival = c.system_rule("start").map(|r| (r.set, None));
+        c.worker_event(WorkerEvent::State(LinkState::Connected));
+        c
+    }
+
+    fn tells(c: &mut Controller, volume: u8) {
+        c.on_frame(Incoming { cmd: 0x09, data: vec![volume], raw: vec![] });
+    }
+
+    fn told(c: &Controller) -> i64 {
+        c.device_info["volume"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn a_starting_speaker_gets_its_volume_back() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        let mut s = Settings::default();
+        s.set_int("device/volume", 5);
+        s.set_list("live/systemRules", &["start=none;other;volume:12".to_string()]);
+        let mut c = connected(s, &rt);
+        assert_eq!(told(&c), 12);
+        tells(&mut c, 8); // its own, while it starts
+        c.settle_look();
+        assert_eq!(told(&c), 12);
+        // turned off and on again: the start rule is over, the volume stays
+        c.worker_event(WorkerEvent::State(LinkState::Disconnected));
+        c.worker_event(WorkerEvent::State(LinkState::Connected));
+        assert_eq!(told(&c), 12);
+        for _ in 0..SETTLE {
+            c.settle_look();
+        }
+        // its buttons count from here on, a mute does not
+        tells(&mut c, 3);
+        tells(&mut c, 0);
+        assert_eq!(c.volume_wanted(), Some(3));
+        // a rule borrows it
+        c.follow_rule_settings(RuleSettings { volume: Some(10), ..Default::default() });
+        tells(&mut c, 10);
+        c.follow_rule_settings(RuleSettings::default());
+        assert_eq!(told(&c), 3);
+    }
+
+    #[test]
+    fn the_last_face_comes_back() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        let mut c = connected(Settings::default(), &rt);
+        c.start_show = Some("face:1169 Night walk".into());
+        c.settle_look();
+        assert_eq!(c.watchface.as_ref().map(|w| (w.0, w.1.as_str())), Some((1169, "Night walk")));
+        // something chosen before the speaker came wins
+        c.start_show = Some("face:1 Old".into());
+        c.keep_shown("face:1 Old");
+        c.set_mode(DisplayMode::Idle);
+        assert!(c.start_show.is_none() && c.settings.opt_string("live/lastShown").is_none());
     }
 }
