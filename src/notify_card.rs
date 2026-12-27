@@ -184,7 +184,7 @@ mod tests {
     fn falls_back_to_the_notification_image() {
         let red = NotifyImage { width: 2, height: 2, rgba: [255, 0, 0, 255].repeat(4) };
         let src = IconSource { image: Some(&red), ..Default::default() };
-        let img = card_icon("no such application 7f3a", src).unwrap();
+        let img = card_icon("zzq7f3a", src).unwrap();
         assert_eq!((img.width(), img.height()), (56, 56));
         assert_eq!(img.get_pixel(28, 28).0, [255, 0, 0, 255]);
     }
