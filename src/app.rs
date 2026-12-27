@@ -137,6 +137,9 @@ pub enum Msg {
     AudioConnect(bool, Result<(), String>),
     SoundPlayed(Result<(), String>),
     Discovered(Result<Vec<(String, String)>, String>),
+    /// the speaker did not answer at the first address and is paired with the second
+    #[cfg(target_os = "linux")]
+    Moved(String, String),
     GalleryThumb(String, Option<Frame>),
     RuleImage(String, Result<(Vec<Frame>, u32), String>),
     FolderThumb(PathBuf, Option<Frame>),
@@ -922,6 +925,13 @@ impl Controller {
                 }
                 Err(_) => {}
             },
+            #[cfg(target_os = "linux")]
+            Msg::Moved(old, new) => {
+                if old == self.mac && self.conn != Conn::Connected {
+                    self.add_log(tr!("log.new_address"));
+                    self.command(Command::SetMac(new));
+                }
+            }
             Msg::Discovered(r) => {
                 self.discovering = false;
                 match r {
@@ -1223,6 +1233,15 @@ impl Controller {
     fn worker_event(&mut self, e: WorkerEvent) {
         match e {
             WorkerEvent::State(s) => {
+                #[cfg(target_os = "linux")]
+                if s == LinkState::Disconnected && self.conn == Conn::Connecting && !crate::transport::is_device_path(&self.mac) {
+                    let (tx, mac) = (self.tx.clone(), self.mac.clone());
+                    self.rt.spawn(async move {
+                        if let Some(new) = bluez::moved_to(&mac).await {
+                            let _ = tx.send(Msg::Moved(mac, new));
+                        }
+                    });
+                }
                 self.conn = match s {
                     LinkState::Disconnected => Conn::Disconnected,
                     LinkState::Connecting => Conn::Connecting,

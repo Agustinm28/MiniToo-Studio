@@ -760,6 +760,7 @@ transport.port_closed = port closed
 
 # ---------------------------------------------------------------- src/app.rs
 log.connecting = connecting to {mac}…
+log.new_address = the speaker has another Bluetooth address; using the new one
 log.http_port_busy = HTTP server: port {port} is in use ({error})
 log.http_listening = HTTP server: 127.0.0.1:{port}
 log.notifications_error = notifications: {error}

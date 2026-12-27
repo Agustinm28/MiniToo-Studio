@@ -101,6 +101,14 @@ pub fn avrcp_volume(volume: u8) -> u16 {
     (volume.min(15) as u16 * 127).div_ceil(15)
 }
 
+/// The address the speaker has now, if `mac` is not paired any more and one MiniToo is: it can
+/// come back with another one. No search, only what the system knows.
+#[cfg(target_os = "linux")]
+pub async fn moved_to(mac: &str) -> Option<String> {
+    let conn = linux::system().await.ok()?;
+    paired_instead(&linux::managed_objects(&conn).await.ok()?, mac)
+}
+
 /// Classic discovery for `secs` seconds: `(name, MAC)`, devices with "Divoom" in the name first.
 pub async fn discover(secs: u64) -> Result<Vec<(String, String)>, String> {
     #[cfg(target_os = "linux")]
@@ -347,6 +355,26 @@ fn battery_from(objects: &Objects, mac: &str) -> BatteryInfo {
     BatteryInfo { percent, audio_connected, found: true }
 }
 
+/// The only paired MiniToo, unless `mac` is paired itself. With two of them it is not ours to choose.
+#[cfg(target_os = "linux")]
+fn paired_instead(objects: &Objects, mac: &str) -> Option<String> {
+    let mut paired: Vec<(String, bool)> = objects
+        .values()
+        .filter_map(|ifaces| ifaces.get("org.bluez.Device1"))
+        .filter(|dev| dev.get("Paired").and_then(|v| v.downcast_ref::<bool>().ok()).unwrap_or(false))
+        .filter_map(|dev| Some((str_prop(dev, "Address")?.to_uppercase(), str_prop(dev, "Name").is_some_and(|n| n.to_lowercase().contains("minitoo")))))
+        .collect();
+    if paired.iter().any(|(addr, _)| addr.eq_ignore_ascii_case(mac)) {
+        return None;
+    }
+    paired.retain(|(_, minitoo)| *minitoo);
+    paired.dedup();
+    match &paired[..] {
+        [(addr, _)] => Some(addr.clone()),
+        _ => None,
+    }
+}
+
 /// Devices of `adapter` seen by the current discovery (they have `RSSI`) or connected now,
 /// "Divoom" first, then by signal strength.
 #[cfg(target_os = "linux")]
@@ -530,6 +558,23 @@ mod tests {
         assert!(!battery_from(&o, "B1:21:81:05:E2:65").audio_connected);
         obj(&mut o, &format!("{DEV}/player0"), "org.bluez.MediaControl1", vec![("Connected", v(true))]);
         assert!(battery_from(&o, "B1:21:81:05:E2:65").audio_connected);
+    }
+
+    #[test]
+    fn the_speaker_with_a_new_address() {
+        const NEW: &str = "/org/bluez/hci0/dev_B1_21_81_05_E2_66";
+        let speaker = |addr: &str, paired: bool| vec![("Address", v(addr)), ("Name", v("Divoom MiniToo-Audio")), ("Paired", v(paired))];
+        let old = "B1:21:81:05:E2:65";
+        let mut o = Objects::new();
+        obj(&mut o, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", "org.bluez.Device1", vec![("Address", v("AA:BB:CC:DD:EE:FF")), ("Name", v("Phone")), ("Paired", v(true))]);
+        assert_eq!(paired_instead(&o, old), None);
+        obj(&mut o, NEW, "org.bluez.Device1", speaker("B1:21:81:05:E2:66", false));
+        assert_eq!(paired_instead(&o, old), None); // somebody else's
+        obj(&mut o, NEW, "org.bluez.Device1", speaker("B1:21:81:05:E2:66", true));
+        assert_eq!(paired_instead(&o, old).as_deref(), Some("B1:21:81:05:E2:66"));
+        obj(&mut o, DEV, "org.bluez.Device1", speaker(old, true));
+        assert_eq!(paired_instead(&o, old), None); // it is only off
+        assert_eq!(paired_instead(&o, "00:00:00:00:00:01"), None); // two of them
     }
 
     #[test]

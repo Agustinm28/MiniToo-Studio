@@ -765,6 +765,7 @@ transport.port_closed = порт закрыт
 
 # ---------------------------------------------------------------- src/app.rs
 log.connecting = подключение к {mac}…
+log.new_address = у колонки другой адрес Bluetooth; используется новый
 log.http_port_busy = HTTP-сервер: порт {port} занят ({error})
 log.http_listening = HTTP-сервер: 127.0.0.1:{port}
 log.notifications_error = уведомления: {error}

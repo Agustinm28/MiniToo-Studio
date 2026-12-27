@@ -726,6 +726,7 @@ transport.port_closed = puerto cerrado
 
 # ---------------------------------------------------------------- log and app
 log.connecting = conectando con {mac}…
+log.new_address = el parlante tiene otra dirección Bluetooth; se usa la nueva
 log.http_port_busy = servidor HTTP: el puerto {port} está en uso ({error})
 log.http_listening = servidor HTTP: 127.0.0.1:{port}
 log.notifications_error = notificaciones: {error}
