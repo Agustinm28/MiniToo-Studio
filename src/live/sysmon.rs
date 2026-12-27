@@ -306,8 +306,9 @@ impl Sampler {
             out.mem_used = total - avail;
         }
         out.cpu_temp = cpu_temperature();
-        if let Some((busy, used, total)) = amd_gpu() {
+        if let Some((busy, temp, used, total)) = amd_gpu() {
             out.gpu = Some(busy);
+            out.gpu_temp = temp;
             out.vram = Some((used, total));
         } else if !self.no_nvidia {
             match nvidia_smi() {
@@ -373,14 +374,16 @@ fn cpu_temperature() -> Option<f64> {
     None
 }
 
-/// AMD GPU through sysfs: (busy %, VRAM used, VRAM total).
+/// AMD GPU through sysfs: (busy %, temperature, VRAM used, VRAM total).
 #[cfg(target_os = "linux")]
-fn amd_gpu() -> Option<(f64, f64, f64)> {
+fn amd_gpu() -> Option<(f64, Option<f64>, f64, f64)> {
     for card in ["card1", "card0", "card2"] {
         let base = format!("/sys/class/drm/{card}/device");
         let Some(busy) = read_trim(&format!("{base}/gpu_busy_percent")).and_then(|v| v.parse::<f64>().ok()) else { continue };
         let num = |f: &str| read_trim(&format!("{base}/{f}")).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        return Some((busy, num("mem_info_vram_used"), num("mem_info_vram_total")));
+        let sensors = std::fs::read_dir(format!("{base}/hwmon")).ok().into_iter().flatten().flatten();
+        let temp = sensors.filter_map(|s| read_trim(&s.path().join("temp1_input").to_string_lossy())?.parse::<f64>().ok()).next();
+        return Some((busy, temp.map(|t| t / 1000.0), num("mem_info_vram_used"), num("mem_info_vram_total")));
     }
     None
 }
