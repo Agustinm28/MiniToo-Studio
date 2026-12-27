@@ -140,6 +140,7 @@ pub fn run(core: CoreHandle, opts: &UiOptions) -> UiExit {
     let app_exit = exit.clone();
     let debug = opts.debug;
     let shot = opts.screenshot_dir.clone();
+    let handle = core.clone();
     let result = eframe::run_native(
         "minitoo-studio",
         native,
@@ -157,6 +158,8 @@ pub fn run(core: CoreHandle, opts: &UiOptions) -> UiExit {
             Ok(Box::new(StudioApp::new(core, debug, shot, app_exit, acted)))
         }),
     );
+    // it holds the context of the window, with its fonts and pictures
+    handle.set_repaint(Box::new(|| {}));
     if let Err(e) = result {
         log::error!("window: {e}");
     }

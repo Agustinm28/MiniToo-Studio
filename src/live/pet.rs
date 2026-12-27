@@ -339,6 +339,10 @@ impl LiveMode for Pet {
         cx.timer(EVERY, 0);
     }
 
+    fn rest(&mut self) {
+        self.anim.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         self.update(cx);
         cx.publish(self.anim.frames[0].clone());

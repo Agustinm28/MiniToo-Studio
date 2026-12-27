@@ -349,6 +349,11 @@ impl LiveMode for Retro {
         cx.timer(Duration::ZERO, MINUTE);
     }
 
+    fn rest(&mut self) {
+        self.drawn.clear();
+        self.anim.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         self.update(cx);
         // the first ones may still be empty

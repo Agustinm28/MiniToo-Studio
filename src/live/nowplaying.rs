@@ -714,6 +714,10 @@ impl LiveMode for NowPlaying {
         self.poll_again = false;
     }
 
+    fn rest(&mut self) {
+        self.anim.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         let frame = match self.look {
             Look::Card => self.render_at(self.p.position),

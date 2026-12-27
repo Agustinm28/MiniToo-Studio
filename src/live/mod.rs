@@ -220,6 +220,8 @@ pub trait LiveMode: Send {
     fn start(&mut self, _cx: &mut ModeCx) {}
     /// Last release.
     fn stop(&mut self, _cx: &mut ModeCx) {}
+    /// Stopped and the window is closed: drop the pictures [`LiveMode::render`] can draw again.
+    fn rest(&mut self) {}
     /// Draw and `publish` the current frame (also used by "refresh").
     fn render(&mut self, cx: &mut ModeCx);
     fn on_timer(&mut self, _cx: &mut ModeCx, _token: u64) {}
@@ -499,6 +501,8 @@ pub struct HostEffects {
 pub struct ModeHost {
     pub slots: Vec<ModeSlot>,
     pub services: Services,
+    /// the window is open: stopped modes keep their pictures, their pages come and go
+    watched: bool,
 }
 
 impl ModeHost {
@@ -531,7 +535,7 @@ impl ModeHost {
             .into_iter()
             .map(|mode| ModeSlot { mode, refs: 0, epoch: 1, frame: None, revision: 0, status: String::new() })
             .collect();
-        ModeHost { slots, services }
+        ModeHost { slots, services, watched: false }
     }
 
     pub fn index(&self, id: &str) -> Option<usize> {
@@ -614,6 +618,17 @@ impl ModeHost {
         if slot.refs == 0 {
             let _ = self.call(i, settings, sessions, |m, cx| m.stop(cx));
             self.slots[i].epoch += 1;
+            if !self.watched {
+                self.slots[i].mode.rest();
+            }
+        }
+    }
+
+    /// The window opens or closes.
+    pub fn set_watched(&mut self, on: bool) {
+        self.watched = on;
+        if !on {
+            self.slots.iter_mut().filter(|s| s.refs == 0).for_each(|s| s.mode.rest());
         }
     }
 
@@ -700,6 +715,11 @@ impl Once {
         cx.timer(Duration::from_millis(step as u64), ONCE + self.run);
     }
 
+    /// Drops the frames.
+    pub fn clear(&mut self) {
+        *self = Once { run: self.run + 1, ..Default::default() };
+    }
+
     /// The frame of this moment, for the app.
     pub fn publish(&self, cx: &mut ModeCx) {
         let at = self.since.map_or(usize::MAX, |s| s.elapsed().as_millis() as usize / self.step.max(1) as usize);
@@ -748,6 +768,34 @@ pub fn shortest_period(frames: Vec<Frame>) -> Vec<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stopped modes hold no pictures once the window is closed, and draw them again.
+    #[test]
+    fn modes_rest() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut settings = Settings::memory();
+        let mut host = ModeHost::new(Services { rt: rt.handle().clone(), http: reqwest::Client::new(), sink: Arc::new(|_| {}) });
+        let count = |host: &ModeHost, id: &str| match host.get(id).unwrap().mode.view() {
+            ModeView::Loop(a) | ModeView::Atmosphere(AtmosphereView { anim: a, .. }) | ModeView::Retro(RetroView { anim: a, .. }) => Some(a.frames.len()),
+            _ => None,
+        };
+        let loops: Vec<_> = host.ids().into_iter().filter(|id| count(&host, id).is_some()).collect();
+        assert_eq!(loops.len(), 10);
+        for id in loops {
+            host.set_watched(true);
+            host.acquire(id, &mut settings, &[]);
+            let all = count(&host, id);
+            host.release(id, &mut settings, &[]);
+            assert!(all > Some(1) && count(&host, id) == all, "{id}"); // another page of the window
+            host.set_watched(false);
+            assert_eq!(count(&host, id), Some(0), "{id}");
+            host.acquire(id, &mut settings, &[]);
+            host.set_watched(false);
+            assert_eq!(count(&host, id), all, "{id}"); // on the speaker
+            host.release(id, &mut settings, &[]);
+            assert_eq!(count(&host, id), Some(0), "{id}");
+        }
+    }
 
     #[test]
     fn period() {

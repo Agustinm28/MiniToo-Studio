@@ -3627,6 +3627,7 @@ impl Controller {
                 self.show_volume();
             }
             Command::WatchVolume(on) => {
+                self.modes.set_watched(on);
                 if on {
                     self.start_timer(TimerKind::Volume, 0);
                 } else {

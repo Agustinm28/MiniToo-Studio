@@ -320,6 +320,10 @@ impl LiveMode for Atmosphere {
         "moon"
     }
 
+    fn rest(&mut self) {
+        self.anim.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         self.ensure_loaded(cx);
         cx.publish(self.anim.frames[0].clone());

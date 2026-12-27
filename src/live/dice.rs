@@ -144,6 +144,10 @@ impl LiveMode for Dice {
         self.once.play(cx, frames(&self.last), STEP);
     }
 
+    fn rest(&mut self) {
+        self.once.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         self.once.publish(cx);
         cx.set_status(self.last.text());

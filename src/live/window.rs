@@ -228,6 +228,11 @@ impl LiveMode for Window {
         self.weather.start(cx);
     }
 
+    fn rest(&mut self) {
+        self.look = None;
+        self.anim.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         self.update(cx);
         cx.publish(self.anim.frames[0].clone());

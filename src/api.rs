@@ -106,6 +106,13 @@ pub struct Anim {
     pub revision: u64,
 }
 
+impl Anim {
+    /// Drops the frames.
+    pub fn clear(&mut self) {
+        *self = Anim { revision: self.revision + 1, ..Default::default() };
+    }
+}
+
 // ---------------------------------------------------------------------- image page
 
 #[derive(Clone, Debug, Default, PartialEq)]

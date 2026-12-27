@@ -205,6 +205,10 @@ impl LiveMode for Blocks {
         cx.timer(Duration::ZERO, TICK);
     }
 
+    fn rest(&mut self) {
+        self.once.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         self.update(cx);
         self.once.publish(cx);

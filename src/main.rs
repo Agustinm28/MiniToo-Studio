@@ -81,6 +81,14 @@ fn post(port: u16, path: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
 }
 
 fn main() {
+    // glibc gives each thread a heap of its own and keeps in it what was freed. Few heaps, and
+    // pictures (60 KB) apart from them, so their memory goes back at once
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: only settings of the allocator, before there are other threads
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 48 * 1024);
+    }
     // the output of commands goes to the terminal we were started from
     #[cfg(windows)]
     // SAFETY: no arguments to get wrong; without a parent console it just fails
@@ -197,12 +205,17 @@ fn main() {
 /// Polls the snapshot until `done(snapshot, serial_at_start)` holds.
 fn wait_until(core: &CoreHandle, done: impl Fn(&minitoo::api::Snapshot, u64) -> bool) {
     let start = core.snapshot().show_window_serial;
-    loop {
+    for _turn in 0u64.. {
         let s = core.snapshot();
         if s.quit || done(&s, start) {
             return;
         }
         answer_windows();
+        // the controller lets go of its pictures a moment after the window, and uses more later
+        #[cfg(target_os = "linux")]
+        if _turn % 400 == 10 {
+            release_memory();
+        }
         std::thread::sleep(Duration::from_millis(150));
     }
 }

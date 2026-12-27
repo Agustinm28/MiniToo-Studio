@@ -126,6 +126,11 @@ impl LiveMode for Aquarium {
         cx.timer(EVERY, 0);
     }
 
+    fn rest(&mut self) {
+        self.drawn = None;
+        self.anim.clear();
+    }
+
     fn render(&mut self, cx: &mut ModeCx) {
         self.update(cx);
         cx.publish(self.anim.frames[0].clone());
