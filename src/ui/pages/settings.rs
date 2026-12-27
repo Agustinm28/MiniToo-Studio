@@ -298,7 +298,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
                     let buf = st.mac.get_or_insert_with(|| s.mac.clone());
                     let r = w::text_field(ui, buf, Field { hint: "B1:21:81:05:E2:65", width: ui.available_width() - kw - 12.0, mono: true, ..Default::default() });
                     if r.lost_focus() {
-                        let v = buf.trim().to_uppercase();
+                        let v = crate::transport::normalize_mac(buf);
                         if v != s.mac {
                             cx.send(Command::SetMac(v));
                         }

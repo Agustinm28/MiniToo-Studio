@@ -36,6 +36,9 @@ pub fn parse_mac(mac: &str) -> Option<[u8; 6]> {
 }
 
 pub fn normalize_mac(mac: &str) -> String {
+    if mac.trim().starts_with('/') {
+        return mac.trim().to_string(); // a device path keeps its case
+    }
     mac.trim().to_ascii_uppercase().replace('-', ":")
 }
 
@@ -372,6 +375,7 @@ mod tests {
         assert_eq!(parse_mac("b1-21-81-05-e2-65"), Some([0xb1, 0x21, 0x81, 0x05, 0xe2, 0x65]));
         assert_eq!(parse_mac("B1:21:81"), None);
         assert!(is_device_path("/dev/rfcomm0"));
+        assert_eq!(normalize_mac(" /dev/rfcomm0 "), "/dev/rfcomm0");
         assert!(is_device_path("COM5"));
         assert!(!is_device_path("B1:21:81:05:E2:65"));
         assert_eq!(normalize_mac(" b1:21:81:05:e2:65 "), "B1:21:81:05:E2:65");
