@@ -201,6 +201,11 @@ curl -X POST -d '{"app":"build","summary":"Build finished","body":"0 errors"}' \
 | Audio visualizer | PipeWire | cpal (loopback) | cpal (input) |
 | Now playing, notifications, lock screen, battery | D-Bus | — | — |
 | Tray | StatusNotifierItem | tray-icon | tray-icon |
+| Rules per app | KWin script (KDE only) | ✅ | — |
+| Global shortcuts | KGlobalAccel (KDE only) | ✅ | — |
+| Sound over USB or Bluetooth, volume of the computer | PipeWire / WirePlumber | ✅ | — |
+| Rules for sleep, wake and shutdown | logind | ✅ | — |
+| Start on login | `~/.config/autostart` | ✅ | — |
 
 Linux is tested on a real speaker. The Windows build is type-checked
 (`./build.sh --windows`) but not tried on a device yet; macOS is untested.

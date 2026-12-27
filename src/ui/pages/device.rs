@@ -13,7 +13,7 @@ use egui::{Rect, Sense, Ui, pos2, vec2};
 pub struct State {
     card_h: [f32; 2],
     volume: Debounce,
-    windows: Debounce,
+    computer: Debounce,
     noise: [Debounce; 8],
     app: usize,
     text: String,
@@ -25,7 +25,7 @@ impl Default for State {
         State {
             card_h: [0.0; 2],
             volume: Debounce::default(),
-            windows: Debounce::default(),
+            computer: Debounce::default(),
             noise: Default::default(),
             app: 0,
             text: tr!("device_page.notice.default_text").into(),
@@ -91,7 +91,7 @@ fn sound_card(ui: &mut Ui, cx: &mut Cx, st: &mut State, min_h: f32) -> f32 {
         let shown = st.volume.value(d.volume.unwrap_or(0) as f32);
         let label = if known { format!("{} / {VOLUME_MAX}", shown.round() as i32) } else { "—".into() };
         let lw = PixStyle::new(12).measure("16 / 16").x;
-        if d.windows_volume.is_some() {
+        if d.computer_volume.is_some() {
             w::hint_small(ui, tr!("panel.volume"), 12.0);
         }
         w::row(ui, 30.0, 10.0, |ui| {
@@ -106,20 +106,20 @@ fn sound_card(ui: &mut Ui, cx: &mut Cx, st: &mut State, min_h: f32) -> f32 {
         if let Some(v) = st.volume.poll(ui, 200) {
             cx.send(Command::SetVolume(v.round() as u8));
         }
-        if let Some(level) = d.windows_volume {
-            w::hint_small(ui, tr!("panel.windows_volume"), 12.0);
+        if let Some(level) = d.computer_volume {
+            w::hint_small(ui, tr!("panel.computer_volume"), 12.0);
             w::row(ui, 30.0, 10.0, |ui| {
                 w::pixel_icon(ui, "screen", 2, p.text, None);
-                let shown = st.windows.value(level as f32);
+                let shown = st.computer.value(level as f32);
                 let sw = ui.available_width() - lw - 10.0;
                 let (_, v) = w::slider(ui, shown, 0.0, 100.0, 1.0, sw, true, "");
                 if (v - shown).abs() > 0.01 {
-                    st.windows.moved(v);
+                    st.computer.moved(v);
                 }
                 w::pixel_text(ui, &format!("{}%", v.round() as i32), PixStyle::new(12), p.text);
             });
-            if let Some(v) = st.windows.poll(ui, 100) {
-                cx.send(Command::SetWindowsVolume(v.round() as u8));
+            if let Some(v) = st.computer.poll(ui, 100) {
+                cx.send(Command::SetComputerVolume(v.round() as u8));
             }
         }
         let audio = d.audio_connected;
@@ -144,8 +144,8 @@ fn sound_card(ui: &mut Ui, cx: &mut Cx, st: &mut State, min_h: f32) -> f32 {
             tr!("device_page.sound.hint_no_audio")
         };
         w::hint_small(ui, t, 12.0);
-        // where all sound of the computer goes; the choice exists on Windows only
-        if cfg!(windows) {
+        // where all sound of the computer goes
+        if cfg!(desktop) {
             let l = d.sound_links;
             w::hint_small(ui, tr!("device_page.sound.output"), 12.0);
             w::row(ui, 33.0, 8.0, |ui| {

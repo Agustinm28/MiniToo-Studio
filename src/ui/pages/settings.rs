@@ -224,7 +224,7 @@ fn tray_icon_row(ui: &mut Ui, cx: &mut Cx) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 fn hotkeys_group(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     let h = &cx.snap.hotkeys;
     let labels = [tr!("settings.hotkeys.next_mode"), tr!("settings.hotkeys.brighter"), tr!("settings.hotkeys.dimmer"), tr!("settings.hotkeys.sound_output")];
@@ -366,7 +366,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             }
         });
 
-        #[cfg(windows)]
+        #[cfg(desktop)]
         hotkeys_group(ui, cx, st);
 
         w::group(ui, tr!("settings.group.app"), |ui| {
@@ -377,7 +377,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
             if w::checkbox(ui, s.start_hidden, tr!("settings.start_hidden"), true).clicked() {
                 cx.send(Command::SetStartHidden(!s.start_hidden));
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             if w::checkbox(ui, s.autostart, tr!("settings.autostart"), true).clicked() {
                 cx.send(Command::SetAutostart(!s.autostart));
             }

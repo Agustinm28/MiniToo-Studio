@@ -1,10 +1,17 @@
-//! Global keyboard shortcuts (Windows).
+//! Global keyboard shortcuts: `RegisterHotKey` on Windows, KGlobalAccel on Linux (KDE).
 
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT};
+pub use imp::Hotkeys;
 
-/// `Ctrl+Alt+Shift+M` → (modifiers, virtual key).
+const MOD_ALT: u32 = 1;
+const MOD_CONTROL: u32 = 2;
+const MOD_SHIFT: u32 = 4;
+const MOD_WIN: u32 = 8;
+
+#[cfg(target_os = "linux")]
+#[path = "linux/hotkeys.rs"]
+mod imp;
+
+/// `Ctrl+Alt+Shift+M` → (modifiers, virtual key), numbered as Windows does.
 fn parse(text: &str) -> Option<(u32, u32)> {
     let mut mods = 0;
     let mut key = None;
@@ -14,7 +21,7 @@ fn parse(text: &str) -> Option<(u32, u32)> {
             "ctrl" | "control" => mods |= MOD_CONTROL,
             "alt" => mods |= MOD_ALT,
             "shift" => mods |= MOD_SHIFT,
-            "win" => mods |= MOD_WIN,
+            "win" | "meta" | "super" => mods |= MOD_WIN,
             _ if key.is_some() => return None,
             p => {
                 key = Some(match p {
@@ -43,43 +50,51 @@ fn parse(text: &str) -> Option<(u32, u32)> {
     (mods & !MOD_SHIFT != 0 || key >= 0x70).then_some((mods, key))
 }
 
-/// Shortcuts in force until dropped.
-pub struct Hotkeys {
-    thread: u32,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
+#[cfg(windows)]
+mod imp {
+    use super::parse;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT};
 
-impl Hotkeys {
-    /// `pressed` gets the position in `keys`. Also tells which of them do not work: malformed, or
-    /// taken by another program. An empty one is just off.
-    pub fn start(keys: &[String], pressed: impl Fn(usize) + Send + 'static) -> (Hotkeys, Vec<bool>) {
-        let parsed: Vec<_> = keys.iter().map(|k| (k.trim().is_empty(), parse(k))).collect();
-        let (tx, rx) = std::sync::mpsc::channel();
-        // shortcuts belong to the thread that registers them and end with it
-        let handle = std::thread::spawn(move || {
-            // SAFETY: no window; the message is a local
-            unsafe {
-                let failed = parsed.iter().enumerate().map(|(i, (empty, k))| !empty && !k.is_some_and(|(m, vk)| RegisterHotKey(std::ptr::null_mut(), i as i32, m, vk) != 0)).collect();
-                let _ = tx.send((GetCurrentThreadId(), failed));
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    if msg.message == WM_HOTKEY {
-                        pressed(msg.wParam);
+    /// Shortcuts in force until dropped.
+    pub struct Hotkeys {
+        thread: u32,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Hotkeys {
+        /// `pressed` gets the position in `keys`. Also tells which of them do not work: malformed, or
+        /// taken by another program. An empty one is just off.
+        pub fn start(keys: &[String], pressed: impl Fn(usize) + Send + 'static) -> (Hotkeys, Vec<bool>) {
+            let parsed: Vec<_> = keys.iter().map(|k| (k.trim().is_empty(), parse(k))).collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            // shortcuts belong to the thread that registers them and end with it
+            let handle = std::thread::spawn(move || {
+                // SAFETY: no window; the message is a local
+                unsafe {
+                    let failed = parsed.iter().enumerate().map(|(i, (empty, k))| !empty && !k.is_some_and(|(m, vk)| RegisterHotKey(std::ptr::null_mut(), i as i32, m, vk) != 0)).collect();
+                    let _ = tx.send((GetCurrentThreadId(), failed));
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        if msg.message == WM_HOTKEY {
+                            pressed(msg.wParam);
+                        }
                     }
                 }
-            }
-        });
-        let (thread, failed) = rx.recv().unwrap_or_else(|_| (0, vec![true; keys.len()]));
-        (Hotkeys { thread, handle: Some(handle) }, failed)
+            });
+            let (thread, failed) = rx.recv().unwrap_or_else(|_| (0, vec![true; keys.len()]));
+            (Hotkeys { thread, handle: Some(handle) }, failed)
+        }
     }
-}
 
-impl Drop for Hotkeys {
-    fn drop(&mut self) {
-        // SAFETY: the thread runs until it gets this message
-        unsafe { PostThreadMessageW(self.thread, WM_QUIT, 0, 0) };
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+    impl Drop for Hotkeys {
+        fn drop(&mut self) {
+            // SAFETY: the thread runs until it gets this message
+            unsafe { PostThreadMessageW(self.thread, WM_QUIT, 0, 0) };
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
         }
     }
 }

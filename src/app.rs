@@ -47,7 +47,7 @@ pub enum TimerKind {
     GallerySave,
     ClaudeExpire,
     Battery,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     SoundLinks,
     Night,
     /// the speaker put a screen of its own over ours
@@ -56,13 +56,13 @@ pub enum TimerKind {
     Settle,
     SourceAsk,
     /// whether the USB audio came after it was asked for
-    #[cfg(windows)]
+    #[cfg(desktop)]
     UsbCheck,
     ListenEnd,
     Volume,
     /// the forecast the speaker keeps
     Weather,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Foreground,
 }
 
@@ -75,7 +75,7 @@ const SETTLE_FIXES: u8 = 3;
 /// Work mode (`0x13`) of the speaker while it plays white noise.
 const WORK_NOISE: i64 = 14;
 /// Work mode with the sound of the USB cable; the USB sound card exists only in it.
-#[cfg(windows)]
+#[cfg(desktop)]
 const WORK_USB: u8 = 7;
 
 /// The program in front, see `check_foreground`.
@@ -92,14 +92,14 @@ struct Front {
     asking: bool,
 }
 
-/// Which way the sound of the computer goes to the speaker (Windows).
+/// Which way the sound of the computer goes to the speaker.
 #[derive(Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(desktop), allow(dead_code))]
 struct SoundRoute {
     /// the user's choice, kept in the settings: USB, or else Bluetooth; `None` moves nothing
     usb: Option<bool>,
     keep: crate::api::KeepOutput,
-    /// checks left that enforce the choice. Windows picks an output of its own when one comes or
+    /// checks left that enforce the choice. The system picks an output of its own when one comes or
     /// goes; after that a change in its settings is respected until the next connection.
     settle: u8,
     /// checks with the Bluetooth audio not as wanted; a few, so as not to fight the speaker
@@ -123,17 +123,17 @@ pub enum Msg {
     Capture(capture::CaptureEvent),
     Notification(Result<notifications::DesktopNotification, String>),
     ScreenLock(bool),
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Session(crate::platform::session::SessionEvent, std::sync::mpsc::Sender<()>),
     Battery(bluez::BatteryInfo),
-    #[cfg(windows)]
+    #[cfg(desktop)]
     SoundLinks(crate::api::SoundLinks, Option<String>),
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Hotkey(usize),
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Playing(Vec<String>),
-    #[cfg(windows)]
-    WindowsVolume(Option<f32>),
+    #[cfg(desktop)]
+    ComputerVolume(Option<f32>),
     AudioConnect(bool, Result<(), String>),
     SoundPlayed(Result<(), String>),
     Discovered(Result<Vec<(String, String)>, String>),
@@ -255,8 +255,8 @@ pub struct Controller {
     sound_variants: HashMap<ClaudeState, String>,
     sound: sound::Player,
     sound_links: crate::api::SoundLinks,
-    /// 0..1, the output Windows plays on
-    windows_volume: Option<f32>,
+    /// 0..1, the output the computer plays on
+    computer_volume: Option<f32>,
     /// the last volume set over the data link
     volume_asked: u8,
     sound_route: SoundRoute,
@@ -330,9 +330,9 @@ pub struct Controller {
     /// the user connected with the button: the audio follows once the speaker answers
     audio_want: bool,
     /// look at the work mode after this connection, see `UsbCheck`
-    #[cfg(windows)]
+    #[cfg(desktop)]
     usb_check: bool,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     usb_asked: Option<Instant>,
     /// it is night and the user did not touch the screen since it fell
     night_on: bool,
@@ -350,7 +350,7 @@ pub struct Controller {
     start_show: Option<String>,
     locked: bool,
     asleep: bool,
-    /// Windows waits for this to be dropped before it ends the session
+    /// the system waits for this to be dropped before it ends the session
     session_end: Option<std::sync::mpsc::Sender<()>>,
     /// modes kept running because they are busy, see `LiveMode::busy`
     held: Vec<&'static str>,
@@ -373,10 +373,10 @@ pub struct Controller {
     screen_sent: bool,
     /// gallery id of the image a rule shows, and the image once it is loaded
     rule_image: Option<(String, Option<Content>)>,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(desktop), allow(dead_code))]
     front: Front,
     hotkeys_failed: Vec<bool>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     hotkeys: Option<crate::platform::hotkeys::Hotkeys>,
 
     tray: Option<tray::Tray>,
@@ -547,11 +547,11 @@ impl Controller {
                 .collect(),
             sound: sound::Player::default(),
             sound_links: Default::default(),
-            windows_volume: None,
+            computer_volume: None,
             volume_asked: VOLUME_MAX,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             autostart: crate::platform::autostart::enabled(),
-            #[cfg(not(windows))]
+            #[cfg(not(desktop))]
             autostart: false,
             sound_route: SoundRoute {
                 usb: match settings.string("device/soundOutput", "").as_str() {
@@ -612,9 +612,9 @@ impl Controller {
             noise_since: Instant::now(),
             source_want: None,
             audio_want: false,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             usb_check: false,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             usb_asked: None,
             noise: crate::api::Noise {
                 on: false, // the speaker tells
@@ -653,7 +653,7 @@ impl Controller {
             rule_image: None,
             front: Front::default(),
             hotkeys_failed: vec![false; HOTKEYS.len()],
-            #[cfg(windows)]
+            #[cfg(desktop)]
             hotkeys: None,
             tray: None,
             tray_state: None,
@@ -685,6 +685,11 @@ impl Controller {
             }
         }
         self.shutdown();
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::foreground::stop().await;
+            crate::platform::audio::stop();
+        }
     }
 
     fn shutdown(&mut self) {
@@ -697,6 +702,10 @@ impl Controller {
         self.notify_guard = None;
         self.leave(if self.session_end.is_some() { "shutdown" } else { "quit" });
         self.worker.shutdown();
+        #[cfg(desktop)]
+        {
+            self.hotkeys = None;
+        }
     }
 
     // ------------------------------------------------------------------ timers
@@ -738,7 +747,7 @@ impl Controller {
         screensaver::spawn_watch(&self.rt, Arc::new(move |active| {
             let _ = tx.send(Msg::ScreenLock(active));
         }));
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.opts.connect {
             use crate::platform::session::{SessionEvent, spawn_watch};
             let tx = self.tx.clone();
@@ -748,7 +757,7 @@ impl Controller {
                     let _ = wait.recv_timeout(Duration::from_secs(4));
                 }
                 if e == SessionEvent::Sleep {
-                    // ponytail: time for the worker to send it; Windows gives 2 s
+                    // ponytail: time for the worker to send it; Windows gives 2 s, logind 5
                     std::thread::sleep(Duration::from_millis(700));
                 }
             });
@@ -761,9 +770,9 @@ impl Controller {
             self.spawn_tray();
         }
         self.start_timer(TimerKind::Battery, 1000);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         self.start_timer(TimerKind::SoundLinks, 100);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         self.start_timer(TimerKind::Foreground, 1000);
         self.check_night();
         self.start_timer(TimerKind::Night, 10_000);
@@ -890,12 +899,12 @@ impl Controller {
                 self.set_away(active);
                 self.show_held_rule();
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Msg::Session(e, done) => self.on_session(e, done),
             Msg::Battery(info) => self.on_battery(info),
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Msg::SoundLinks(l, default) => self.on_sound_links(l, default),
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Msg::Hotkey(i) => self.on_hotkey(i),
             Msg::AudioConnect(on, r) => {
                 match r {
@@ -926,9 +935,9 @@ impl Controller {
                     self.gallery_changed = true;
                 }
             }
-            #[cfg(windows)]
-            Msg::WindowsVolume(v) => self.windows_volume = v,
-            #[cfg(windows)]
+            #[cfg(desktop)]
+            Msg::ComputerVolume(v) => self.computer_volume = v,
+            #[cfg(desktop)]
             Msg::Playing(list) => {
                 self.front.asking = false;
                 self.front.playing.swap(0, 1);
@@ -1065,7 +1074,7 @@ impl Controller {
             TimerKind::Settle => self.settle_look(),
             TimerKind::Weather => self.send_weather(),
             TimerKind::SourceAsk => {
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 {
                     self.usb_asked = Some(Instant::now()); // the link drops: do not ask twice
                 }
@@ -1073,7 +1082,7 @@ impl Controller {
                     self.command_bytes(0x05, vec![m]);
                 }
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             TimerKind::UsbCheck => {
                 if !self.sound_links.usb {
                     // no cable: back to Bluetooth, and do not ask again until USB is seen
@@ -1089,14 +1098,14 @@ impl Controller {
                 self.check_night();
                 self.start_timer(TimerKind::Night, 10_000);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             TimerKind::Foreground => {
                 self.check_foreground();
                 let tx = self.tx.clone();
-                self.rt.spawn_blocking(move || tx.send(Msg::WindowsVolume(crate::platform::win_audio::volume())));
+                self.rt.spawn_blocking(move || tx.send(Msg::ComputerVolume(crate::platform::audio::volume())));
                 self.start_timer(TimerKind::Foreground, 1000);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             TimerKind::SoundLinks => {
                 self.check_sound_links();
                 self.start_timer(TimerKind::SoundLinks, 2000);
@@ -1229,7 +1238,7 @@ impl Controller {
                     self.arrive();
                     self.settle();
                     // the speaker starts on Bluetooth even with the cable in
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     {
                         let lately = self.usb_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
                         self.usb_check = !lately && self.sound_route.usb != Some(false) && self.settings.bool("device/usbSeen", false);
@@ -1350,15 +1359,15 @@ impl Controller {
         self.set_info("screenOn", json!(on));
     }
 
-    /// The speaker over Bluetooth is the output of Windows: its volume and that of Windows are
+    /// The speaker over Bluetooth is the output of the computer: the volumes of both are
     /// one, kept the same by the Bluetooth audio link.
     fn one_volume(&self) -> bool {
-        self.sound_links.on_bluetooth && self.windows_volume.is_some()
+        self.sound_links.on_bluetooth && self.computer_volume.is_some()
     }
 
     fn speaker_volume(&self) -> Option<u8> {
         if self.one_volume() {
-            return self.windows_volume.map(|v| (v * VOLUME_MAX as f32).round() as u8);
+            return self.computer_volume.map(|v| (v * VOLUME_MAX as f32).round() as u8);
         }
         let told = self.device_info.get("volume")?.as_i64()?.clamp(0, 15) as u8;
         // asked over the data link, it says 15 for the top two steps
@@ -1437,11 +1446,13 @@ impl Controller {
         self.command_bytes(0x08, vec![v]);
         self.command_bytes(0x09, vec![]);
         self.set_info("volume", json!(v));
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.one_volume() {
-            self.set_windows_volume(level);
+            self.set_computer_volume(level);
+            #[cfg(target_os = "linux")]
+            return; // it goes over AVRCP by itself, in all its steps
         }
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let _ = level;
         // and over AVRCP, or the next sync of the audio link sets the old volume back
         let mac = self.mac.clone();
@@ -1452,12 +1463,12 @@ impl Controller {
         });
     }
 
-    #[cfg(windows)]
-    fn set_windows_volume(&mut self, level: f32) {
-        self.windows_volume = Some(level);
+    #[cfg(desktop)]
+    fn set_computer_volume(&mut self, level: f32) {
+        self.computer_volume = Some(level);
         self.rt.spawn_blocking(move || {
-            if let Err(e) = crate::platform::win_audio::set_volume(level) {
-                log::debug!("Windows volume: {e}");
+            if let Err(e) = crate::platform::audio::set_volume(level) {
+                log::debug!("computer volume: {e}");
             }
         });
     }
@@ -1559,7 +1570,7 @@ impl Controller {
                     self.source_want = None;
                     self.start_timer(TimerKind::Redraw, 300);
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 if std::mem::take(&mut self.usb_check) && byte(0) == 0 && !self.noise.on {
                     self.switch_source(WORK_USB, 100);
                     self.start_timer(TimerKind::UsbCheck, 15_000);
@@ -1737,7 +1748,7 @@ impl Controller {
     fn app_rules_changed(&mut self) {
         let list: Vec<String> = self.app_rules.iter().map(AppRule::serialize).collect();
         self.settings.set_list("live/appRules", &list);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         self.apply_app_rules();
     }
 
@@ -1797,7 +1808,7 @@ impl Controller {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn on_session(&mut self, e: crate::platform::session::SessionEvent, done: std::sync::mpsc::Sender<()>) {
         use crate::platform::session::SessionEvent;
         match e {
@@ -1842,7 +1853,7 @@ impl Controller {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn apply_app_rules(&mut self) {
         use crate::platform::foreground;
         let front = self.front.program.as_str();
@@ -1859,7 +1870,7 @@ impl Controller {
 
     /// Follows the program in front. A new one counts when seen twice, so passing by does not
     /// flicker; our own window changes nothing.
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn check_foreground(&mut self) {
         use crate::platform::foreground;
         self.front.programs = if self.page == crate::ui::RULES_PAGE { foreground::with_windows() } else { Vec::new() };
@@ -1892,7 +1903,7 @@ impl Controller {
 
     fn start_hotkeys(&mut self) {
         self.hotkeys_failed = vec![false; HOTKEYS.len()];
-        #[cfg(windows)]
+        #[cfg(desktop)]
         {
             self.hotkeys = None; // frees the old ones first
             if self.settings.bool("hotkeys/enabled", false) {
@@ -1908,7 +1919,7 @@ impl Controller {
 
     /// Moves the sound now; a remembered choice follows, "don't change" stays.
     fn switch_sound(&mut self, _usb: bool) {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         match self.sound_route.usb {
             Some(_) => self.set_sound_output(Some(_usb)),
             None => {
@@ -1918,7 +1929,7 @@ impl Controller {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn on_hotkey(&mut self, i: usize) {
         match HOTKEYS[i].0 {
             "nextMode" if self.rotation.running() && self.rotation.count() > 1 => self.command(Command::RotationNext),
@@ -2584,13 +2595,13 @@ impl Controller {
 
     // ------------------------------------------------------------------ battery
 
-    /// Reads which link Windows plays on; it also changes outside the app (cable, settings).
-    #[cfg(windows)]
+    /// Reads which link the computer plays on; it also changes outside the app (cable, settings).
+    #[cfg(desktop)]
     fn check_sound_links(&self) {
         let (mac, tx) = (self.mac.clone(), self.tx.clone());
         self.rt.spawn_blocking(move || {
-            let name = bluez::windows::device_name(&mac);
-            let _ = tx.send(Msg::SoundLinks(crate::platform::win_audio::links(name.as_deref()), crate::platform::win_audio::default_id()));
+            let name = bluez::audio_name(&mac);
+            let _ = tx.send(Msg::SoundLinks(crate::platform::audio::links(name.as_deref()), crate::platform::audio::default_id()));
         });
     }
 
@@ -2598,30 +2609,30 @@ impl Controller {
     fn set_sound_output(&mut self, usb: Option<bool>) {
         self.settings.set_string("device/soundOutput", usb.map_or("keep", |usb| if usb { "usb" } else { "bluetooth" }));
         self.sound_route = SoundRoute { usb, settle: 1, ..Default::default() };
-        #[cfg(windows)]
+        #[cfg(desktop)]
         self.check_sound_links();
     }
 
     /// Keeps the sound on the chosen link when the speaker connects or its links change, or on
     /// the other link while the chosen one is missing.
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn play_over(&mut self, usb: bool) {
-        use crate::platform::win_audio;
-        let name = if usb { Some(win_audio::USB_NAME.to_string()) } else { bluez::windows::device_name(&self.mac) };
-        if let Some(id) = name.and_then(|n| win_audio::output_id(&n)) {
+        use crate::platform::audio;
+        let name = if usb { Some(audio::USB_NAME.to_string()) } else { bluez::audio_name(&self.mac) };
+        if let Some(id) = name.and_then(|n| audio::output_id(&n)) {
             self.play_on(&id);
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn play_on(&mut self, id: &str) {
-        match crate::platform::win_audio::set_default(id) {
+        match crate::platform::audio::set_default(id) {
             Ok(()) => self.check_sound_links(), // show it at once
-            Err(e) => self.add_log(tr!("log.audio_error", error = e.message())),
+            Err(e) => self.add_log(tr!("log.audio_error", error = e)),
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn on_sound_links(&mut self, l: crate::api::SoundLinks, default: Option<String>) {
         let changed = (l.usb, l.bluetooth) != (self.sound_links.usb, self.sound_links.bluetooth);
         let before = std::mem::replace(&mut self.sound_links, l);
@@ -2647,7 +2658,7 @@ impl Controller {
                         self.play_over(true); // the sound stays on the speaker
                     }
                     let (mac, tx) = (self.mac.clone(), self.tx.clone());
-                    self.rt.spawn_blocking(move || tx.send(Msg::AudioConnect(false, bluez::windows::allow_audio(&mac, false).map(drop))));
+                    self.rt.spawn_blocking(move || tx.send(Msg::AudioConnect(false, bluez::allow_audio(&mac, false).map(drop))));
                 } else {
                     self.connect_audio(true);
                 }
@@ -2655,7 +2666,7 @@ impl Controller {
         }
         let Some(usb) = self.sound_route.usb else {
             let back = self.sound_route.keep.check(&before, &l, default, SoundRoute::SETTLE);
-            if let Some(id) = back.filter(|id| crate::platform::win_audio::is_connected(id)) {
+            if let Some(id) = back.filter(|id| crate::platform::audio::is_connected(id)) {
                 self.play_on(&id);
             }
             return;
@@ -3603,11 +3614,11 @@ impl Controller {
                     self.stop_timer(TimerKind::Volume);
                 }
             }
-            Command::SetWindowsVolume(_v) => {
-                #[cfg(windows)]
+            Command::SetComputerVolume(_v) => {
+                #[cfg(desktop)]
                 {
                     self.settle = 0;
-                    self.set_windows_volume(_v.min(100) as f32 / 100.0);
+                    self.set_computer_volume(_v.min(100) as f32 / 100.0);
                 }
             }
             Command::PlayPause => {
@@ -3725,12 +3736,12 @@ impl Controller {
             Command::SetCloseToTray(v) => self.settings.set_bool("ui/closeToTray", v),
             Command::SetStartHidden(v) => self.settings.set_bool("ui/startHidden", v),
             Command::SetAutostart(v) => {
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 match crate::platform::autostart::set(v) {
                     Ok(()) => self.autostart = v,
                     Err(e) => self.add_log(format!("{}: {e}", tr!("settings.autostart"))),
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(desktop))]
                 let _ = v;
             }
             Command::SetLanguage(code) => {
@@ -4376,7 +4387,7 @@ impl Controller {
                 screen_on: self.device_info.get("screenOn").and_then(|v| v.as_bool()).unwrap_or(true),
                 brightness: self.brightness_now(),
                 volume: self.speaker_volume(),
-                windows_volume: self.windows_volume.filter(|_| self.sound_links.on_usb).map(|v| (v * 100.0).round() as u8),
+                computer_volume: self.computer_volume.filter(|_| self.sound_links.on_usb).map(|v| (v * 100.0).round() as u8),
                 playing: self.device_info.get("playing").and_then(|v| v.as_bool()),
                 reported: self.reported(),
                 heartbeat: self.device_info.get("heartbeat").and_then(|v| v.as_str()).map(String::from),

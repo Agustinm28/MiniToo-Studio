@@ -234,7 +234,7 @@ fn overlays_box(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
     let n = &snap.notify;
     let notify = if n.enabled { tr!("modes.notify.status_on", sec = n.duration) } else { tr!("modes.notify.status_off").into() };
     let mut rows = vec![(NOTIFY, tr!("modes.notify.title"), notify)];
-    if cfg!(windows) {
+    if cfg!(desktop) {
         for (id, title, n) in [(RULES, tr!("modes.rules.title"), snap.rules.list.len()), (SYSTEM, tr!("modes.system.title"), snap.rules.system.len())] {
             rows.push((id, title, if n == 0 { tr!("modes.rules.none").into() } else { trn!("modes.rules.count", n) }));
         }

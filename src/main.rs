@@ -244,7 +244,7 @@ fn run_windows(core: &CoreHandle, args: &Args, start_hidden: bool) {
     }
 }
 
-/// The graphics driver stays loaded after the window is gone: gives Windows back the memory it
+/// The graphics driver stays loaded after the window is gone: gives back the memory the app
 /// no longer touches.
 fn release_memory() {
     #[cfg(windows)]
@@ -252,6 +252,11 @@ fn release_memory() {
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no pointers; it only returns free memory of the allocator
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

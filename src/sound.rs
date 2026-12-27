@@ -226,7 +226,8 @@ pub struct Player {
 }
 
 impl Player {
-    /// Plays mono `samples` (RATE Hz) on the A2DP sink of the speaker with this MAC. `done`
+    /// Plays mono `samples` (RATE Hz) on the output of the speaker with this MAC: the USB cable if
+    /// it is in, else Bluetooth. `done`
     /// gets the outcome from the playback thread: an error if the speaker is not connected as
     /// audio or PipeWire is unavailable.
     pub fn play(&mut self, mac: &str, samples: Vec<f32>, done: DoneFn) {
@@ -348,16 +349,17 @@ mod linux {
     }
 
     pub fn start(mac: &str, samples: Vec<f32>, done: DoneFn) -> std::io::Result<PwThread> {
+        let usb = crate::platform::audio::output_id(crate::platform::audio::USB_NAME);
         let done: Done = Arc::new(Mutex::new(Some(done)));
         let (d1, d2) = (done.clone(), done);
         let mac = mac.to_string();
-        PwThread::spawn("minitoo-sound", move |ml| setup(ml, mac, samples, d1), move |e| finish(&d2, Err(e)))
+        PwThread::spawn("minitoo-sound", move |ml| setup(ml, mac, usb, samples, d1), move |e| finish(&d2, Err(e)))
     }
 
     /// Finds the sink in the registry, then (on the core `done` of a sync, when the registry
     /// has been listed) opens a playback stream on it. The loop quits when the stream drains.
     /// If the stream never starts, the idle thread stays until the next sound replaces it.
-    fn setup(ml: &pw::main_loop::MainLoopRc, mac: String, samples: Vec<f32>, done: Done) -> Result<pipewire_util::Guard, String> {
+    fn setup(ml: &pw::main_loop::MainLoopRc, mac: String, usb: Option<String>, samples: Vec<f32>, done: Done) -> Result<pipewire_util::Guard, String> {
         let no_pw = |_| tr!("sound.no_pipewire").to_string();
         let context = pw::context::ContextRc::new(ml, None).map_err(no_pw)?;
         let core = context.connect_rc(None).map_err(no_pw)?;
@@ -373,7 +375,8 @@ mod linux {
                 }
                 let Some(props) = g.props else { return };
                 let (name, class) = (props.get("node.name").unwrap_or(""), props.get("media.class").unwrap_or(""));
-                if is_speaker_sink(name, class, &mac) {
+                let cable = usb.as_deref() == Some(name);
+                if cable || found.borrow().is_none() && is_speaker_sink(name, class, &mac) {
                     *found.borrow_mut() = Some(name.to_string());
                 }
             })

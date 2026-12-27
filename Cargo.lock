@@ -2917,6 +2917,8 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "tray-icon",
+ "wayland-client",
+ "wayland-protocols",
  "windows",
  "windows-sys 0.61.2",
  "xcap",

@@ -270,7 +270,7 @@ pub struct ClaudeView {
 
 // ---------------------------------------------------------------------- device
 
-/// The speaker's audio links on Windows: connected, and playing the sound of the computer.
+/// The speaker's audio links: connected, and playing the sound of the computer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SoundLinks {
     pub usb: bool,
@@ -279,13 +279,13 @@ pub struct SoundLinks {
     pub on_bluetooth: bool,
     /// the chosen link is missing, the other one is in use
     pub fallback: bool,
-    /// the user's choice: USB, or else Bluetooth; `None` keeps the output Windows had
+    /// the user's choice: USB, or else Bluetooth; `None` keeps the output there was
     pub choice: Option<bool>,
     /// with the cable in, Bluetooth is for the data only
     pub data_only: bool,
 }
 
-/// Keeps the output of Windows when the speaker connects: Windows itself moves the sound to an
+/// Keeps the output of the computer when the speaker connects: the system itself moves the sound to an
 /// output that has just come.
 #[derive(Debug, Default)]
 pub struct KeepOutput {
@@ -295,7 +295,7 @@ pub struct KeepOutput {
 }
 
 impl KeepOutput {
-    /// `default` is the output Windows plays on now; returns the one to put back.
+    /// `default` is the output in use now; returns the one to put back.
     pub fn check(&mut self, before: &SoundLinks, now: &SoundLinks, default: Option<String>, settle: u8) -> Option<String> {
         if (now.usb && !before.usb) || (now.bluetooth && !before.bluetooth) {
             self.settle = settle;
@@ -341,12 +341,12 @@ mod sound_links_tests {
     use super::{KeepOutput, SoundLinks};
 
     #[test]
-    fn keeps_the_output_of_windows() {
+    fn keeps_the_output() {
         let id = |s: &str| Some(s.to_string());
         let (none, on, off) = (SoundLinks::default(), SoundLinks { bluetooth: true, on_bluetooth: true, ..Default::default() }, SoundLinks { bluetooth: true, ..Default::default() });
         let mut k = KeepOutput::default();
         assert_eq!(k.check(&none, &none, id("headset"), 3), None);
-        assert_eq!(k.check(&none, &on, id("speaker"), 3), id("headset"), "Windows moved the sound");
+        assert_eq!(k.check(&none, &on, id("speaker"), 3), id("headset"), "the system moved the sound");
         for _ in 0..3 {
             assert_eq!(k.check(&off, &off, id("headset"), 3), None);
         }
@@ -394,9 +394,9 @@ pub struct DeviceView {
     pub brightness: u8,
     /// the speaker's own volume, 0..`VOLUME_MAX`
     pub volume: Option<u8>,
-    /// 0..100, that of Windows while it plays on the speaker over USB; over Bluetooth both are one
+    /// 0..100, that of the computer while it plays on the speaker over USB; over Bluetooth both are one
     /// volume, and other outputs are not the speaker's business
-    pub windows_volume: Option<u8>,
+    pub computer_volume: Option<u8>,
     pub playing: Option<bool>,
     /// «Что сообщает колонка»: (label, value)
     pub reported: Vec<(String, String)>,
@@ -421,7 +421,7 @@ pub struct SettingsView {
     pub zstd_level: i32,
     pub close_to_tray: bool,
     pub start_hidden: bool,
-    /// starts with Windows
+    /// starts with the session
     pub autostart: bool,
     /// `ui/language`: a catalog code or `auto`
     pub language: String,
@@ -637,7 +637,7 @@ pub fn is_leaving(event: &str) -> bool {
     matches!(event, "sleep" | "shutdown" | "quit")
 }
 
-/// Shows a mode or sets the speaker once a program comes to the front (Windows).
+/// Shows a mode or sets the speaker once a program comes to the front.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppRule {
     pub program: String,
@@ -883,7 +883,7 @@ pub enum Command {
     Connect(bool),
     SetBrightness(u8),
     SetVolume(u8),
-    SetWindowsVolume(u8),
+    SetComputerVolume(u8),
     PlayPause,
     PrevTrack,
     NextTrack,
@@ -1001,7 +1001,7 @@ pub enum Command {
     SetAlertCaption(bool),
     SetAgentsView(crate::faces::AgentsView),
     SetSounds(bool),
-    /// all sound of the computer to the speaker: over USB (`true`) or Bluetooth (Windows)
+    /// all sound of the computer to the speaker: over USB (`true`) or Bluetooth
     /// where the sound goes when the speaker connects, see `SoundLinks::choice`
     SetSoundOutput(Option<bool>),
     /// see `SoundLinks::data_only`

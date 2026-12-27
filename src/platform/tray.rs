@@ -18,7 +18,7 @@ pub struct TrayState {
     pub menu: TrayMenu,
 }
 
-/// The quick controls in the menu (Windows).
+/// The quick controls in the menu.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrayMenu {
     pub theme: crate::api::Theme,
@@ -137,7 +137,7 @@ fn argb32(img: &image::RgbaImage) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
-    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
     use ksni::TrayMethods;
     use tokio::sync::watch;
 
@@ -200,8 +200,21 @@ mod imp {
                 }
                 .into()
             };
+            let check = |label: &str, checked: bool, enabled: bool, action: TrayAction| -> MenuItem<Self> {
+                CheckmarkItem { label: label.into(), checked, enabled, activate: Box::new(move |t: &mut Self| (t.on)(action)), ..Default::default() }.into()
+            };
+            let m = &self.state.menu;
+            let modes = m.modes.iter().map(|(id, title)| check(title, m.mode == Some(*id), true, TrayAction::ShowMode(id))).collect();
+            let sound = vec![
+                check("USB", m.sound.on_usb, m.sound.usb, TrayAction::Sound(true)),
+                check("Bluetooth", m.sound.on_bluetooth, m.sound.bluetooth, TrayAction::Sound(false)),
+            ];
             vec![
                 item(tr!("tray.show"), "window", true, TrayAction::ShowWindow),
+                MenuItem::Separator,
+                SubMenu { label: tr!("tray.modes").into(), icon_name: "view-grid".into(), submenu: modes, ..Default::default() }.into(),
+                SubMenu { label: tr!("tray.sound").into(), icon_name: "audio-volume-high".into(), enabled: m.sound.usb || m.sound.bluetooth, submenu: sound, ..Default::default() }.into(),
+                check(tr!("tray.screen"), m.screen_on, m.connected, TrayAction::ToggleScreen),
                 CheckmarkItem {
                     label: tr!("tray.claude_mode").into(),
                     checked: self.state.claude_mode,

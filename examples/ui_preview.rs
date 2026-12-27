@@ -308,7 +308,7 @@ fn build() -> Snapshot {
             screen_on: true,
             brightness: 80,
             volume: Some(7),
-            windows_volume: std::env::var("MINITOO_ONE_VOLUME").is_err().then_some(60),
+            computer_volume: std::env::var("MINITOO_ONE_VOLUME").is_err().then_some(60),
             playing: Some(false),
             reported: vec![
                 (loc("Громкость", "Volume").into(), "7 / 15".into()),

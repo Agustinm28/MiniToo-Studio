@@ -72,7 +72,7 @@ settings.hotkeys.hint = Ctrl, Alt, Shift или Win и буква, цифра, F
 settings.group.app = Приложение
 settings.close_to_tray = Сворачивать в трей при закрытии окна
 settings.start_hidden = Запускаться свёрнутым в трей
-settings.autostart = Запускаться вместе с Windows (свёрнутым в трей)
+settings.autostart = Запускать вместе с компьютером (свёрнутым в трей)
 settings.version = Версия {version}
 settings.cli.prefix = "Командная строка: "
 settings.cli.send = --send файл.gif [--fit crop|fit|stretch]
@@ -151,7 +151,7 @@ panel.on_screen = На экране: {what}
 panel.on_screen_alert = На экране: {what}  •  тревога Claude
 panel.brightness = Яркость экрана
 panel.volume = Громкость колонки
-panel.windows_volume = Громкость Windows
+panel.computer_volume = Громкость компьютера
 panel.log_show = Журнал
 panel.log_show_count = Журнал  ({count})
 panel.log_hide = Скрыть журнал
@@ -239,6 +239,8 @@ capture.restart_unsupported = недоступно
 
 # ---------------------------------------------------------------- screensaver (src/platform/screensaver.rs)
 platform.screensaver.listening = ScreenSaver.ActiveChanged: слушаю как {name}
+platform.windows.unavailable = KDE не сообщает об открытых окнах, правила для приложений не работают: {error}
+platform.session.delay = Настройка колонки перед сном или выключением компьютера
 
 
 # ================================================================ страницы «Изображение», «Экран», «Колонка»

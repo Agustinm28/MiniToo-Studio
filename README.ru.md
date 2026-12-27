@@ -189,6 +189,11 @@ curl -X POST -d '{"app":"build","summary":"Сборка готова","body":"0 
 | Визуализатор звука | PipeWire | cpal (loopback) | cpal (вход) |
 | Сейчас играет, уведомления, блокировка, батарея | D-Bus | — | — |
 | Трей | StatusNotifierItem | tray-icon | tray-icon |
+| Правила для приложений | скрипт KWin (только KDE) | ✅ | — |
+| Глобальные сочетания клавиш | KGlobalAccel (только KDE) | ✅ | — |
+| Звук по USB или Bluetooth, громкость компьютера | PipeWire / WirePlumber | ✅ | — |
+| Правила для сна, пробуждения и выключения | logind | ✅ | — |
+| Запуск при входе | `~/.config/autostart` | ✅ | — |
 
 Linux проверен на настоящей колонке. Сборка под Windows проходит проверку типов
 (`./build.sh --windows`), но на устройстве ещё не запускалась; macOS не проверялся.

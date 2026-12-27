@@ -14,7 +14,11 @@ pub async fn poll(mac: String) -> BatteryInfo {
     #[cfg(target_os = "linux")]
     {
         match linux::system().await {
-            Ok(conn) => linux::managed_objects(&conn).await.map(|o| battery_from(&o, &mac)).unwrap_or_default(),
+            Ok(conn) => {
+                let mut info = linux::managed_objects(&conn).await.map(|o| battery_from(&o, &mac)).unwrap_or_default();
+                info.audio_connected |= super::audio::output_id(super::audio::USB_NAME).is_some();
+                info
+            }
             Err(_) => BatteryInfo::default(),
         }
     }
@@ -33,6 +37,10 @@ pub async fn poll(mac: String) -> BatteryInfo {
 pub async fn connect_audio(mac: String, on: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        // taken off by the app: the connection is there, only its sound is not
+        if on && allow_audio(&mac, true)? {
+            return Ok(());
+        }
         linux::connect_audio(&mac, on).await
     }
     #[cfg(windows)]
@@ -43,6 +51,32 @@ pub async fn connect_audio(mac: String, on: bool) -> Result<(), String> {
     {
         let _ = (mac, on);
         Err(tr!("bluez.unsupported").into())
+    }
+}
+
+/// What the speaker's Bluetooth output is found by, see `audio::output_id`.
+#[cfg(desktop)]
+pub fn audio_name(mac: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::device_name(mac)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(format!("bluez_output.{}.", mac.to_uppercase().replace(':', "_")))
+    }
+}
+
+/// Allows the Bluetooth audio of the speaker, or not; the data link stays. `false`: it was so already.
+#[cfg(desktop)]
+pub fn allow_audio(mac: &str, on: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        windows::allow_audio(mac, on)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        super::audio::allow_bluetooth(mac, on)
     }
 }
 

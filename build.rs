@@ -8,6 +8,11 @@ const ICON: &str = "assets/minitoo-studio.ico";
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={ICON}");
+    // the systems with all the desktop integrations
+    println!("cargo:rustc-check-cfg=cfg(desktop)");
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|v| v == "windows" || v == "linux") {
+        println!("cargo:rustc-cfg=desktop");
+    }
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     println!("cargo:rustc-env=MINITOO_VERSION={version}{}", commit().map(|c| format!(" · {c}")).unwrap_or_default());
     let is = |key: &str, value: &str| env::var(key).is_ok_and(|v| v == value);

@@ -52,7 +52,7 @@ impl Debounce {
 pub struct State {
     pub brightness: Debounce,
     pub volume: Debounce,
-    windows: Debounce,
+    computer: Debounce,
     log_open: bool,
 }
 
@@ -256,18 +256,18 @@ pub fn show(ui: &mut Ui, cx: &mut Cx, st: &mut State) {
     if let Some(v) = st.volume.poll(ui, 200) {
         cx.send(Command::SetVolume(v.round() as u8));
     }
-    if let Some(level) = d.windows_volume {
+    if let Some(level) = d.computer_volume {
         w::row(ui, 30.0, 8.0, |ui| {
             w::pixel_icon(ui, "screen", 1, p.text_dim, None);
-            let shown = st.windows.value(level as f32);
-            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 1.0, slider_w, true, tr!("panel.windows_volume"));
+            let shown = st.computer.value(level as f32);
+            let (_, v) = w::slider(ui, shown, 0.0, 100.0, 1.0, slider_w, true, tr!("panel.computer_volume"));
             if (v - shown).abs() > 0.01 {
-                st.windows.moved(v);
+                st.computer.moved(v);
             }
             w::pixel_text(ui, &format!("{}%", v.round() as i32), PixStyle::new(11), p.text);
         });
-        if let Some(v) = st.windows.poll(ui, 100) {
-            cx.send(Command::SetWindowsVolume(v.round() as u8));
+        if let Some(v) = st.computer.poll(ui, 100) {
+            cx.send(Command::SetComputerVolume(v.round() as u8));
         }
     }
     ui.spacing_mut().item_spacing.y = 12.0;

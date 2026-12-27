@@ -77,7 +77,7 @@ settings.hotkeys.hint = Ctrl, Alt, Shift or Win plus a letter, a digit, F1–F24
 settings.group.app = Application
 settings.close_to_tray = Minimize to tray when the window is closed
 settings.start_hidden = Start minimized to tray
-settings.autostart = Start with Windows (minimized to tray)
+settings.autostart = Start with the computer (minimized to tray)
 settings.version = Version {version}
 settings.cli.prefix = "Command line: "
 settings.cli.send = --send file.gif [--fit crop|fit|stretch]
@@ -157,7 +157,7 @@ panel.on_screen = On screen: {what}
 panel.on_screen_alert = On screen: {what}  •  Claude alert
 panel.brightness = Screen brightness
 panel.volume = Speaker volume
-panel.windows_volume = Windows volume
+panel.computer_volume = Computer volume
 panel.log_show = Log
 panel.log_show_count = Log  ({count})
 panel.log_hide = Hide log
@@ -245,6 +245,8 @@ capture.restart_unsupported = not available
 
 # ---------------------------------------------------------------- screensaver (src/platform/screensaver.rs)
 platform.screensaver.listening = ScreenSaver.ActiveChanged: listening as {name}
+platform.windows.unavailable = KDE does not tell which windows are open, so rules per app do not work: {error}
+platform.session.delay = Setting the speaker before the computer sleeps or turns off
 
 
 # ================================================================ Image, Screen and Speaker pages

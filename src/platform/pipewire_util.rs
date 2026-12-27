@@ -62,6 +62,11 @@ impl PwThread {
         Ok(PwThread { quit, handle: Some(handle) })
     }
 
+    /// The loop ended by itself.
+    pub fn finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// Asks the loop to quit and waits for the thread (a few milliseconds).
     pub fn stop(&mut self) {
         let _ = self.quit.send(());
