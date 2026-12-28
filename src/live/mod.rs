@@ -42,8 +42,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The face of [`retro`] that the speaker always runs by itself.
+pub const ALONE: &str = "terminal_own";
+
 /// The modes that only inform, on the Studio tab. They take turns in the rotation.
-pub const STUDIO: [&str; 15] = ["clock", "weather", "terminal", "shelter", "neon", "bonfire", "codec", "inventory", "window", "blocks", "aquarium", "atmosphere", "sysmon", "github", "claudestats"];
+pub const STUDIO: [&str; 16] = ["clock", "weather", "terminal", ALONE, "shelter", "neon", "bonfire", "codec", "inventory", "window", "blocks", "aquarium", "atmosphere", "sysmon", "github", "claudestats"];
 
 pub type ModeMsg = Box<dyn Any + Send>;
 
@@ -405,6 +408,10 @@ pub struct RetroView {
     pub effects: [bool; retro::EFFECTS.len()],
     /// it shows the weather of the city of the clock
     pub weather: bool,
+    /// the speaker runs it, and cannot do the effects that move everything
+    pub alone: bool,
+    /// what it types then, empty for its own
+    pub line: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -470,6 +477,8 @@ pub enum ModeCommand {
     RetroColor(usize),
     /// which, on
     RetroEffect(usize, bool),
+    /// what the terminal the speaker runs types; empty for its own
+    RetroLine(String),
     ClaudeStatsStyle(i64),
     /// part, shown
     SysmonShow(String, bool),
@@ -769,6 +778,26 @@ pub fn shortest_period(frames: Vec<Frame>) -> Vec<Frame> {
 mod tests {
     use super::*;
 
+    /// Once the speaker has the face it runs by itself, only a new look is worth telling.
+    #[test]
+    fn alone_is_left_alone() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut settings = Settings::memory();
+        settings.set_string("terminal_own/onSpeaker", "there");
+        let mut host = ModeHost::new(Services { rt: rt.handle().clone(), http: reqwest::Client::new(), sink: Arc::new(|_| {}) });
+        assert!(host.acquire(ALONE, &mut settings, &[]).device_changed);
+        let look = |host: &ModeHost| host.get(ALONE).unwrap().mode.speaker_clock().unwrap().encode(0).name;
+        let before = look(&host);
+        let same = host.command(ALONE, ModeCommand::RetroColor(1), &mut settings, &[]);
+        assert!(!same.device_changed && look(&host) == before);
+        let other = host.command(ALONE, ModeCommand::RetroColor(2), &mut settings, &[]);
+        assert!(other.device_changed && look(&host) != before);
+        let before = look(&host);
+        let line = host.command(ALONE, ModeCommand::RetroLine(" a line that is too long to fit ".into()), &mut settings, &[]);
+        assert!(line.device_changed && look(&host) != before);
+        assert_eq!(settings.string("terminal_own/line", ""), "a line that is too");
+    }
+
     /// Stopped modes hold no pictures once the window is closed, and draw them again.
     #[test]
     fn modes_rest() {
@@ -780,7 +809,7 @@ mod tests {
             _ => None,
         };
         let loops: Vec<_> = host.ids().into_iter().filter(|id| count(&host, id).is_some()).collect();
-        assert_eq!(loops.len(), 10);
+        assert_eq!(loops.len(), 11);
         for id in loops {
             host.set_watched(true);
             host.acquire(id, &mut settings, &[]);

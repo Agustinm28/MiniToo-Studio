@@ -240,6 +240,8 @@ pub fn media_packets(payload: &[u8]) -> Vec<Vec<u8>> {
 
 /// Where our clock lives in the speaker's memory. One place, written over, so nothing piles up.
 pub const OWN_CLOCK_ID: u32 = 9001;
+/// The same for the terminal the speaker runs; those between are of [`crate::ownface`].
+pub const ALONE_CLOCK_ID: u32 = 9007;
 
 /// A clock the speaker draws by itself: a background and pictures it picks by its own time.
 #[derive(Clone, Debug, PartialEq)]
@@ -269,6 +271,9 @@ pub struct DegreesFont {
 /// Small to big; the speaker has no bigger one with the «°C».
 pub static DEGREES: [DegreesFont; 3] =
     [DegreesFont { id: 458, w: 26, h: 10, px: 9, edge: false }, DegreesFont { id: 420, w: 36, h: 14, px: 13, edge: false }, DegreesFont { id: 448, w: 52, h: 24, px: 23, edge: true }];
+
+/// The nearest to the letters of the terminal.
+pub static DEGREES_THIN: DegreesFont = DegreesFont { id: 410, w: 32, h: 10, px: 9, edge: false };
 
 /// Where the speaker writes the degrees, like «-12°C».
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -407,8 +412,8 @@ impl SpeakerClock {
         ClockFiles { name, config, files }
     }
 
-    pub fn select() -> serde_json::Value {
-        serde_json::json!({"Command": "Channel/SetClockSelectId", "ClockId": OWN_CLOCK_ID})
+    pub fn select(id: u32) -> serde_json::Value {
+        serde_json::json!({"Command": "Channel/SetClockSelectId", "ClockId": id})
     }
 }
 

@@ -2,6 +2,7 @@
 //! call and an inventory. Each is a loop the speaker repeats; a new one goes out every minute. Over the picture go
 //! a phosphor colour and the effects of an old tube, chosen for each face.
 
+mod alone;
 mod bonfire;
 mod codec;
 mod inventory;
@@ -9,14 +10,17 @@ mod neon;
 mod shelter;
 mod terminal;
 
-use super::clock::qround;
+pub use alone::LINE;
+
+use super::clock::{qround, saved_city};
 use super::forecast::Forecast;
 use super::sysmon::{Reading, Sensors, level};
-use super::{LiveMode, ModeCommand, ModeCx, ModeMsg, ModeView, RetroView};
+use super::{ALONE, LiveMode, ModeCommand, ModeCx, ModeMsg, ModeView, RetroView};
 use crate::api::Anim;
 use crate::canvas::Canvas;
 use crate::color::Color;
 use crate::frame::{Frame, HEIGHT, WIDTH};
+use crate::protocol::SpeakerClock;
 use chrono::{DateTime, Local, Timelike};
 use std::time::Duration;
 
@@ -49,8 +53,9 @@ struct Face {
     draw: fn(&Data, usize) -> Canvas,
 }
 
-static FACES: [Face; 6] = [
+static FACES: [Face; 7] = [
     Face { id: "terminal", title: "terminal.title", subtitle: "terminal.subtitle", icon: "terminal", count: terminal::N, step: 110, own: false, weather: true, effects: [true, true, true, false], draw: terminal::draw },
+    Face { id: ALONE, title: "terminal_own.title", subtitle: "terminal_own.subtitle", icon: "terminal", count: alone::N, step: alone::STEP, own: false, weather: true, effects: [true, true, false, false], draw: alone::draw },
     Face { id: "shelter", title: "shelter.title", subtitle: "shelter.subtitle", icon: "shelter", count: shelter::N, step: 120, own: true, weather: true, effects: [true, false, false, false], draw: shelter::draw },
     Face { id: "neon", title: "neon.title", subtitle: "neon.subtitle", icon: "city", count: neon::N, step: 110, own: true, weather: true, effects: [true, true, false, true], draw: neon::draw },
     Face { id: "bonfire", title: "bonfire.title", subtitle: "bonfire.subtitle", icon: "flame", count: bonfire::N, step: 110, own: true, weather: false, effects: [false, true, false, false], draw: bonfire::draw },
@@ -257,6 +262,12 @@ pub struct Retro {
     gpu: Option<f64>,
     hot: usize,
     look: Look,
+    /// there is a city for the weather
+    city: bool,
+    /// what the face of the speaker types, or empty for its own
+    line: String,
+    /// what the speaker has to know of the face it runs by itself
+    told: String,
     /// what the loop below was drawn for
     drawn: String,
     anim: Anim,
@@ -277,8 +288,35 @@ impl Retro {
             gpu: None,
             hot: 0,
             look: Look { color: !face.own as usize, effects: face.effects },
+            city: false,
+            line: String::new(),
+            told: String::new(),
             drawn: String::new(),
             anim: Anim::default(),
+        }
+    }
+
+    fn alone(&self) -> bool {
+        self.face.id == ALONE
+    }
+
+    /// The speaker keeps the time by itself: only a new look matters, and the time once a day or
+    /// when the time zone changes. Until it has the face it gets a film of every minute.
+    fn tell(&mut self, cx: &mut ModeCx) {
+        let saved = !cx.settings.string(&format!("{ALONE}/onSpeaker"), "").is_empty();
+        let told = format!(
+            "{} {:?} {} {} {} {} {}",
+            cx.now().format(if saved { "%Y%m%d%z" } else { "%Y%m%d%H%M%z" }),
+            self.look,
+            self.city,
+            self.line,
+            crate::i18n::current().code,
+            crate::i18n::twelve_hours(),
+            crate::i18n::date_pattern(),
+        );
+        if self.told != told {
+            self.told = told;
+            cx.device_frames_changed();
         }
     }
 
@@ -297,14 +335,17 @@ impl Retro {
 
     fn update(&mut self, cx: &mut ModeCx) {
         let now = cx.now();
+        self.city = saved_city(cx.settings).is_some();
         // the loads alone wait for the next minute
         let key = format!(
-            "{:?} {:?} {:?} {} {} {} {} {}",
+            "{:?} {:?} {:?} {} {} {} {} {} {} {}",
             (now.date_naive(), now.hour(), now.minute()),
             self.weather.now().map(|w| (w.code, qround(w.temp), w.is_day)),
             self.look,
             self.cpu.is_some(),
             self.hot,
+            self.city,
+            self.line,
             crate::i18n::current().code,
             crate::i18n::twelve_hours(),
             crate::i18n::date_pattern(),
@@ -312,6 +353,11 @@ impl Retro {
         if self.drawn != key {
             self.drawn = key;
             let data = self.data(now);
+            if self.alone() {
+                let frames = alone::frames(&data, self.city, &self.line, self.look);
+                self.anim = Anim { frames: frames.into(), speed: self.face.step, revision: self.anim.revision + 1 };
+                return;
+            }
             let frames = (0..self.face.count).map(|t| finish(&(self.face.draw)(&data, t), self.look, t, self.face.count)).collect();
             cx.show_loop(&mut self.anim, frames, self.face.step);
         }
@@ -344,8 +390,12 @@ impl LiveMode for Retro {
         if self.face.weather {
             self.weather.start(cx);
         }
-        self.sensors.start(cx);
-        cx.timer(FIRST_SENSE, SENSE);
+        if self.alone() {
+            self.line = cx.settings.string(&format!("{ALONE}/line"), "");
+        } else {
+            self.sensors.start(cx);
+            cx.timer(FIRST_SENSE, SENSE);
+        }
         cx.timer(Duration::ZERO, MINUTE);
     }
 
@@ -356,6 +406,9 @@ impl LiveMode for Retro {
 
     fn render(&mut self, cx: &mut ModeCx) {
         self.update(cx);
+        if self.alone() {
+            self.tell(cx);
+        }
         // the first ones may still be empty
         cx.publish(self.anim.frames[self.anim.frames.len() * 3 / 5].clone());
         if !self.face.weather {
@@ -398,6 +451,10 @@ impl LiveMode for Retro {
         Some((self.anim.frames.to_vec(), self.anim.speed))
     }
 
+    fn speaker_clock(&self) -> Option<SpeakerClock> {
+        self.alone().then(|| alone::clock(&Local::now().naive_local(), self.city, &self.line, self.look))
+    }
+
     fn command(&mut self, cx: &mut ModeCx, cmd: ModeCommand) {
         match cmd {
             ModeCommand::RetroColor(i) => {
@@ -408,13 +465,18 @@ impl LiveMode for Retro {
                 self.look.effects[i] = on;
                 cx.settings.set_bool(&format!("{}/effect{i}", self.face.id), on);
             }
+            ModeCommand::RetroLine(line) if self.alone() => {
+                let line: String = line.trim().chars().take(alone::LINE).collect();
+                self.line = line.trim_end().to_string();
+                cx.settings.set_string(&format!("{ALONE}/line"), &self.line);
+            }
             _ => return,
         }
         self.render(cx);
     }
 
     fn view(&self) -> ModeView {
-        ModeView::Retro(RetroView { anim: self.anim.clone(), color: self.look.color, own: self.face.own, effects: self.look.effects, weather: self.face.weather })
+        ModeView::Retro(RetroView { anim: self.anim.clone(), color: self.look.color, own: self.face.own, effects: self.look.effects, weather: self.face.weather, alone: self.alone(), line: self.line.clone() })
     }
 }
 
@@ -479,6 +541,10 @@ mod tests {
                 let img = finish(&(f.draw)(d, t), look, t, n).to_image();
                 image::imageops::replace(&mut sheet, &img, col as i64 * 164, row as i64 * 132);
             }
+        }
+        for (col, (d, color)) in [(data(12, 2, 40.0), 1), (data(23, 63, 97.0), 2), (data(9, 73, 0.0), 5)].into_iter().enumerate() {
+            let all = alone::frames(&d, true, ["", "¡mañana café! :)", "0123456789012345678"][col], Look { color, effects: [true, true, false, false] });
+            image::imageops::replace(&mut sheet, &all[[20, 50, 40][col]].to_image(), col as i64 * 164, 132);
         }
         sheet.save(dir.join("retro.png")).unwrap();
     }

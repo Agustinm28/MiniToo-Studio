@@ -359,10 +359,10 @@ pub struct Controller {
     held: Vec<&'static str>,
     /// a built-in game is on: live modes and cards do not draw over it
     game: bool,
-    /// name of the clock we last tried to put in the speaker's memory
-    own_clock_tried: String,
-    /// the speaker shows the clock it runs by itself
-    own_clock_shown: bool,
+    /// by mode, name of the clock we last tried to put in the speaker's memory
+    own_clock_tried: HashMap<&'static str, String>,
+    /// the speaker shows the clock of this mode, which it runs by itself
+    own_clock_shown: Option<&'static str>,
     /// programs whose rules hold the screen, see `AppRule::update_held`
     rules_held: Vec<String>,
     /// the mode a rule shows over the chosen one, like the lock-screen clock
@@ -643,8 +643,8 @@ impl Controller {
             session_end: None,
             held: Vec::new(),
             game: false,
-            own_clock_tried: String::new(),
-            own_clock_shown: false,
+            own_clock_tried: HashMap::new(),
+            own_clock_shown: None,
             app_rules: settings.list("live/appRules").iter().filter_map(|r| AppRule::parse(r)).collect(),
             // a rule that never gives the screen back also outlives the app
             rules_held: settings.opt_string("live/ruleHeld").into_iter().collect(),
@@ -1277,8 +1277,9 @@ impl Controller {
             WorkerEvent::MediaSent { id, bytes, frames, ms, ok } => self.on_media_sent(id, bytes, frames, ms, ok),
             WorkerEvent::ClockSaved { name, ok } if name.starts_with("face ") => self.watchface_saved(&name, ok),
             WorkerEvent::ClockSaved { name, ok } => {
-                if ok {
-                    self.settings.set_string("clock/onSpeaker", &format!("{name} {}", self.mac));
+                let saved = format!("{name} {}", self.mac);
+                if ok && let Some(id) = self.own_clock_tried.iter().find(|t| *t.1 == saved).map(|t| *t.0) {
+                    self.settings.set_string(&format!("{id}/onSpeaker"), &saved);
                 }
                 // saving may have changed the screen
                 self.submit_live();
@@ -1662,7 +1663,7 @@ impl Controller {
             return 0;
         }
         self.inflight += 1;
-        self.own_clock_shown = false;
+        self.own_clock_shown = None;
         self.device_content = Some(Content::new(frames.clone(), speed));
         self.last_sent_frame = frames.first().cloned();
         self.mirror = Anim { frames: Arc::new(frames.clone()), speed, revision: self.mirror.revision + 1 };
@@ -1808,7 +1809,7 @@ impl Controller {
     fn leave(&mut self, event: &str) {
         // what we sent is a film of one minute: hand over to the clock the speaker runs itself
         if self.conn == Conn::Connected && self.device_live() == Some("clock") && self.settings.string("clock/onSpeaker", "").ends_with(&self.mac) {
-            self.show_own_clock();
+            self.show_own_clock("clock", protocol::OWN_CLOCK_ID);
         }
         let Some(set) = self.system_rule(event).map(|r| r.set).filter(|_| self.conn == Conn::Connected) else { return };
         if let Some(v) = set.volume {
@@ -1979,36 +1980,39 @@ impl Controller {
 
     /// The clock the speaker runs by itself is the one to show.
     fn native_clock(&self) -> bool {
-        self.device_live() == Some("clock") && self.settings.bool("clock/native", true)
+        self.device_live().is_some_and(|id| id == crate::live::ALONE || id == "clock" && self.settings.bool("clock/native", true))
     }
 
-    fn show_own_clock(&mut self) {
+    fn show_own_clock(&mut self, mode: &'static str, id: u32) {
         self.command_bytes(0x18, protocol::time_args(&Local::now().naive_local()));
         // it picks the hour digits by its own setting
         self.send_json(json!({"Command": "Sys/SetConf", "Time24Flag": !crate::i18n::twelve_hours() as u8}));
-        self.send_json(protocol::SpeakerClock::select());
+        self.send_json(protocol::SpeakerClock::select(id));
         if !self.screen_sent {
             self.send_screen(false); // a new screen may light it
         }
-        self.own_clock_shown = true;
-        self.device_content = self.modes.get("clock").and_then(|s| s.frame.clone()).map(|f| Content::new(vec![f], 1000));
+        self.own_clock_shown = Some(mode);
+        self.device_content = self.modes.get(mode).and_then(|s| s.frame.clone()).map(|f| Content::new(vec![f], 1000));
     }
 
-    /// The clock of the mode on the speaker, and what `clock/onSpeaker` says once it is saved.
-    fn own_clock(&self) -> Option<(protocol::ClockFiles, String)> {
-        let own = self.modes.get(self.device_live()?)?.mode.speaker_clock()?.encode(Local::now().timestamp());
+    /// The clock of the mode on the speaker, and what `<mode>/onSpeaker` says once it is saved.
+    fn own_clock(&self) -> Option<(&'static str, u32, protocol::ClockFiles, String)> {
+        let mode = self.device_live()?;
+        let clock = self.modes.get(mode)?.mode.speaker_clock()?;
+        let own = clock.encode(Local::now().timestamp());
         let saved = format!("{} {}", own.name, self.mac);
-        Some((own, saved))
+        Some((mode, clock.id, own, saved))
     }
 
     /// Keeps the clock in the speaker's memory the same as ours; [`Self::show_own_clock`] shows it.
     fn save_own_clock(&mut self) {
-        let Some((own, name)) = self.own_clock() else { return };
+        let Some((mode, _, own, name)) = self.own_clock() else { return };
+        let key = format!("{mode}/onSpeaker");
         // one try per look and run: the memory wears, and a speaker that refused will refuse again
-        if self.own_clock_tried != name && self.settings.string("clock/onSpeaker", "") != name {
-            self.own_clock_tried = name;
+        if self.own_clock_tried.get(mode) != Some(&name) && self.settings.string(&key, "") != name {
+            self.own_clock_tried.insert(mode, name);
             // until it is there we do not know what is
-            self.settings.set_string("clock/onSpeaker", "");
+            self.settings.set_string(&key, "");
             self.worker.save_clock(own);
         }
     }
@@ -2030,9 +2034,9 @@ impl Controller {
                 self.live_pending = true; // a picture on its way would cover it
                 return;
             }
-            if self.own_clock().is_some_and(|(_, name)| self.settings.string("clock/onSpeaker", "") == name) {
+            if let Some((mode, id, ..)) = self.own_clock().filter(|(mode, .., name)| self.settings.string(&format!("{mode}/onSpeaker"), "") == *name) {
                 self.live_pending = false;
-                self.show_own_clock();
+                self.show_own_clock(mode, id);
                 return;
             }
         }
@@ -3070,7 +3074,7 @@ impl Controller {
         if !self.screen_sent {
             self.send_screen(false);
         }
-        self.own_clock_shown = false;
+        self.own_clock_shown = None;
         if let Some(f) = picture {
             self.mirror = Anim { frames: Arc::new(vec![f]), speed: 1000, revision: self.mirror.revision + 1 };
         }
@@ -4394,7 +4398,7 @@ impl Controller {
             hotkeys: crate::api::HotkeysView { enabled: self.settings.bool("hotkeys/enabled", false), keys: self.hotkey_texts(), failed: self.hotkeys_failed.clone() },
             on_screen,
             last_transfer: self.last_transfer.clone(),
-            mirror: match self.modes.get("clock").filter(|_| self.own_clock_shown) {
+            mirror: match self.own_clock_shown.and_then(|id| self.modes.get(id)) {
                 Some(ModeSlot { frame: Some(f), revision, .. }) => Anim { frames: Arc::new(vec![f.clone()]), speed: 1000, revision: u64::MAX - revision },
                 _ => self.mirror.clone(),
             },

@@ -39,6 +39,7 @@ pub struct State {
     repo_input: String,
     token_input: String,
     ignore_input: Option<String>,
+    line_input: String,
     /// game keys held down on the keyboard, by position in `GAME_KEYS`
     held: [bool; 6],
 }
@@ -59,7 +60,7 @@ pub fn icon_of(id: &str) -> &'static str {
         "clock" | "stopwatch" | "countdown" => "clock",
         "weather" => "sun",
         "atmosphere" => "moon",
-        "terminal" => "terminal",
+        "terminal" | crate::live::ALONE => "terminal",
         "shelter" => "shelter",
         "neon" => "city",
         "bonfire" => "flame",
@@ -680,8 +681,24 @@ fn visualizer_settings(ui: &mut Ui, cx: &mut Cx, v: &VisualizerView) {
 }
 
 /// Colour and effects of the faces like old games.
-fn retro_settings(ui: &mut Ui, cx: &mut Cx, id: &str, v: &RetroView) {
-    use crate::live::retro::{COLORS, EFFECTS};
+fn retro_settings(ui: &mut Ui, cx: &mut Cx, st: &mut State, id: &str, v: &RetroView) {
+    use crate::live::retro::{COLORS, EFFECTS, LINE};
+    if v.alone {
+        w::text(ui, tr!("terminal_own.message"), w::font(13.0), pal().text);
+        let width = ui.available_width().min(260.0);
+        let r = w::text_field(ui, &mut st.line_input, Field { hint: tr!("terminal_own.line"), width, mono: true, ..Default::default() });
+        if let Some((end, _)) = st.line_input.char_indices().nth(LINE) {
+            st.line_input.truncate(end);
+        }
+        // not at every letter: the speaker writes it to its memory
+        if r.lost_focus() && st.line_input.trim() != v.line {
+            send_mode(cx, id, ModeCommand::RetroLine(st.line_input.clone()));
+        }
+        if !r.has_focus() && !r.lost_focus() && st.line_input != v.line {
+            st.line_input = v.line.clone();
+        }
+        w::hint_small(ui, &tr!("terminal_own.message_hint", n = LINE), 11.0);
+    }
     w::text(ui, tr!("modes.retro.color"), w::font(13.0), pal().text);
     let first = !v.own as usize;
     let keys = COLORS.iter().enumerate().skip(first).map(|(i, s)| Key::new(tr!(*s)).accent(i == v.color).checked(i == v.color)).collect();
@@ -689,7 +706,7 @@ fn retro_settings(ui: &mut Ui, cx: &mut Cx, id: &str, v: &RetroView) {
         send_mode(cx, id, ModeCommand::RetroColor(i + first));
     }
     w::text(ui, tr!("modes.retro.effects"), w::font(13.0), pal().text);
-    for (i, s) in EFFECTS.iter().enumerate() {
+    for (i, s) in EFFECTS.iter().enumerate().take(if v.alone { 2 } else { EFFECTS.len() }) {
         if w::checkbox(ui, v.effects[i], tr!(*s), true).clicked() {
             send_mode(cx, id, ModeCommand::RetroEffect(i, !v.effects[i]));
         }
@@ -697,7 +714,7 @@ fn retro_settings(ui: &mut Ui, cx: &mut Cx, id: &str, v: &RetroView) {
     if v.weather && let Some(c) = city::view(cx) {
         city::line(ui, cx, &c);
     }
-    w::hint_small(ui, tr!("modes.retro.hint"), 11.0);
+    w::hint_small(ui, if v.alone { tr!("terminal_own.hint") } else { tr!("modes.retro.hint") }, 11.0);
 }
 
 fn claudestats_settings(ui: &mut Ui, cx: &mut Cx, v: &ClaudeStatsView, status: &str) {
@@ -1109,7 +1126,7 @@ fn settings_group(ui: &mut Ui, cx: &mut Cx, st: &mut State, selected: &str) {
                 }
                 w::hint_small(ui, tr!("modes.atmosphere.hint"), 11.0);
             }
-            (ModeView::Retro(v), id) => retro_settings(ui, cx, id, v),
+            (ModeView::Retro(v), id) => retro_settings(ui, cx, st, id, v),
             (ModeView::NowPlaying(v), id) => player_settings(ui, cx, id, v),
             (ModeView::Water(v), _) => water_settings(ui, cx, v),
             (_, "dice") => dice_settings(ui, cx),

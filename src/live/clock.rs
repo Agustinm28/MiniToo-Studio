@@ -843,7 +843,7 @@ fn heartbeat(c: &mut Canvas, second: u32) {
 }
 
 /// A line of text the speaker fills in: fixed texts and places for its fields.
-struct Line {
+pub(super) struct Line {
     /// field (0 = fixed text) with the text of every value, left edge, width
     parts: Vec<((u8, Vec<String>), f32, f32)>,
     rect: R,
@@ -1061,7 +1061,7 @@ pub fn face_frames(live: &[Live], frames: &[Frame], now: &NaiveDateTime) -> Vec<
 }
 
 /// Which picture of a field the speaker takes.
-fn field_value(f: u8, t: &NaiveDateTime) -> usize {
+pub(super) fn field_value(f: u8, t: &NaiveDateTime) -> usize {
     use chrono::Datelike;
     let hour = if crate::i18n::twelve_hours() { t.hour12().1 } else { t.hour() };
     (match f {
@@ -1129,6 +1129,14 @@ impl Line {
         Line { parts, rect, font, color, glow, outline: false, ink: (rect.y, rect.h), over: (0.0, 0.0) }
     }
 
+    /// The same against the left edge.
+    pub(super) fn left(now: &NaiveDateTime, pattern: &str, rect: R, font: FontSpec, color: Color) -> Self {
+        let mut l = Line::new(now, pattern, rect, font, color, false, false);
+        let by = l.parts.first().map_or(0.0, |p| p.1 - rect.x);
+        l.parts.iter_mut().for_each(|p| p.1 -= by);
+        l
+    }
+
     /// Leaves no empty rows over and under the letters, and room for those that lean out.
     fn fit_ink(&mut self) {
         let base = (self.rect.y + (self.rect.h - self.font.height()) / 2.0 + self.font.ascent()).round();
@@ -1171,7 +1179,7 @@ impl Line {
     }
 
     /// The texts that do not change; the colon blinks in the neon face.
-    fn fixed(&self, c: &mut Canvas, second: u32) {
+    pub(super) fn fixed(&self, c: &mut Canvas, second: u32) {
         for ((f, t), x, _) in &self.parts {
             if *f == 0 && !(self.glow && t[0] == ":" && second % 2 == 0) {
                 self.draw(c, &t[0], *x + self.over.0);
@@ -1179,7 +1187,7 @@ impl Line {
         }
     }
 
-    fn pictures(&self, still: &dyn Fn(u32) -> Canvas) -> Vec<ClockPicture> {
+    pub(super) fn pictures(&self, still: &dyn Fn(u32) -> Canvas) -> Vec<ClockPicture> {
         let last = self.parts.len() - 1;
         let places = self.parts.iter().enumerate().filter(|(_, ((f, _), ..))| *f != 0);
         places
