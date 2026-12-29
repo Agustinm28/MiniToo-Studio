@@ -175,13 +175,11 @@ fn scene_anim(state: ClaudeState, variant: &str, revision: u64) -> Anim {
 }
 
 fn clock_view(style: i64, city: Option<City>, results: Vec<City>) -> ModeView {
-    ModeView::Clock(ClockView { style, city, results, searching: false, search_error: None })
+    ModeView::Clock(ClockView { style, native: false, city, results, searching: false, search_error: None })
 }
 
 fn build() -> Snapshot {
     let now = chrono::Local::now();
-    let src_frames: Vec<Arc<image::RgbaImage>> = (0..6).map(|i| Arc::new(sunset(i))).collect();
-    let preview: Vec<Frame> = src_frames.iter().map(|f| Frame::from_image(f)).collect();
     let names = ["sunset.gif", "cat.png", "pixel-forest.png", "nyan.gif", "logo.webp", "sky.jpg", "mario.png", "wave.gif"];
     let gallery: Vec<GalleryItemView> = names
         .iter()
@@ -195,7 +193,8 @@ fn build() -> Snapshot {
             frames: if n.ends_with(".gif") { 24 } else { 1 },
             sent: i as u32 % 3,
             favorite: i == 1 || i == 3,
-            thumb: if i == 7 { None } else { Some(if i == 0 { preview[0].clone() } else { thumb(i as f32 / 8.0, &n[..n.find('.').unwrap()]) }) },
+            thumb: if i == 7 { None } else { Some(if i == 0 { Frame::from_image(&sunset(0)) } else { thumb(i as f32 / 8.0, &n[..n.find('.').unwrap()]) }) },
+            ..Default::default()
         })
         .collect();
     let mode = |id: &'static str, title: &'static str, subtitle: &'static str, icon: &'static str, status: &str, frame: Frame, view: ModeView, rot: bool| ModeInfo {
@@ -220,7 +219,7 @@ fn build() -> Snapshot {
             "music",
             "Spotify: M83 — Midnight City",
             nowplaying_frame(),
-            ModeView::NowPlaying(NowPlayingView { available: true, player: "Spotify".into(), artist: "M83".into(), title: "Midnight City".into(), playing: true }),
+            ModeView::NowPlaying(NowPlayingView { available: true, player: "Spotify".into(), artist: "M83".into(), title: "Midnight City".into(), playing: true, ..Default::default() }),
             true,
         ),
         mode(
@@ -329,6 +328,7 @@ fn build() -> Snapshot {
             mac: "B1:21:81:05:E2:65".into(),
             channel: 1,
             auto_connect: true,
+            button_audio: true,
             keepalive: 60,
             chunk_delay: 2,
             zstd_level: 19,
@@ -340,24 +340,7 @@ fn build() -> Snapshot {
             time_format: "auto".into(),
             date_format: "auto".into(),
         },
-        image: ImageState {
-            source: Some(SourceImage {
-                path: PathBuf::from("/tmp/sunset.gif"),
-                name: "sunset.gif".into(),
-                width: 320,
-                height: 256,
-                frames: Arc::new(src_frames),
-                delays: Arc::new(vec![160; 6]),
-                id: gallery[0].id.clone(),
-            }),
-            fit: Fit::Crop,
-            pixel_art: false,
-            crop: NRect { x: 0.1, y: 0.1, w: 0.8, h: 0.8 },
-            preview: Anim { frames: Arc::new(preview), speed: 160, revision: 1 },
-            source_frames: 6,
-            gallery: Arc::new(gallery),
-            ..Default::default()
-        },
+        image: ImageState { gallery: Arc::new(gallery), ..Default::default() },
         screen: ScreenState { fps: 5, quality: 1, crisp: false, region: NRect::FULL, ..Default::default() },
         modes,
         rotation: RotationState { running: true, interval: 30, checked: 3, paused: false, progress: 0.3, seconds_left: 21, next_title: tr!("sysmon.title").into() },
@@ -481,6 +464,7 @@ fn apply(s: &mut Snapshot, cmd: Command, timers: &mut Vec<(Instant, Command)>) {
         Command::SetMac(m) => s.settings.mac = m,
         Command::SetChannel(c) => s.settings.channel = c,
         Command::SetAutoConnect(b) => s.settings.auto_connect = b,
+        Command::SetButtonAudio(b) => s.settings.button_audio = b,
         Command::SetKeepalive(v) => s.settings.keepalive = v,
         Command::SetChunkDelay(v) => s.settings.chunk_delay = v,
         Command::SetZstdLevel(v) => s.settings.zstd_level = v,
@@ -499,24 +483,6 @@ fn apply(s: &mut Snapshot, cmd: Command, timers: &mut Vec<(Instant, Command)>) {
             s.settings.date_format = v;
             minitoo::i18n::set_formats(&s.settings.time_format, &s.settings.date_format);
         }
-        Command::SetFit(f) => s.image.fit = f,
-        Command::SetPixelArt(b) => s.image.pixel_art = b,
-        Command::SetCrop(r) => s.image.crop = r,
-        Command::ResetCrop => {
-            if let Some(src) = &s.image.source {
-                s.image.crop = NRect::center_5x4(src.width as f64, src.height as f64);
-            }
-        }
-        Command::SendImage => {
-            s.mirror = Anim { frames: s.image.preview.frames.clone(), speed: s.image.preview.speed, revision: s.mirror.revision + 1 };
-            s.mode = DisplayMode::Image;
-            s.on_screen = loc("изображение", "image").into();
-            s.last_transfer = loc("12.0 КБ, 6 кадр., 800 мс", "12.0 KB, 6 frames, 800 ms").into();
-            s.rotation.running = false;
-            for m in &mut s.modes {
-                m.on_device = false;
-            }
-        }
         Command::GalleryFilter(f) => s.image.filter = f,
         Command::GalleryFavorite(id, on) => {
             let mut g = (*s.image.gallery).clone();
@@ -529,14 +495,6 @@ fn apply(s: &mut Snapshot, cmd: Command, timers: &mut Vec<(Instant, Command)>) {
             let g: Vec<_> = s.image.gallery.iter().filter(|g| g.id != id).cloned().collect();
             s.image.gallery = Arc::new(g);
         }
-        Command::GalleryOpen(id) => {
-            if let Some(src) = s.image.source.as_mut() {
-                src.id = id.clone();
-                if let Some(g) = s.image.gallery.iter().find(|g| g.id == id) {
-                    src.name = g.name.clone();
-                }
-            }
-        }
         Command::GallerySend(id) => {
             if let Some(g) = s.image.gallery.iter().find(|g| g.id == id)
                 && let Some(t) = &g.thumb
@@ -547,7 +505,7 @@ fn apply(s: &mut Snapshot, cmd: Command, timers: &mut Vec<(Instant, Command)>) {
             }
         }
         Command::SetFolder(f) => s.image.folder = f,
-        Command::AddPaths(p) | Command::OpenFiles(p) => {
+        Command::AddPaths(p) => {
             let mut g = (*s.image.gallery).clone();
             for (i, path) in p.iter().enumerate() {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
