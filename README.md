@@ -10,7 +10,7 @@ sessions.
 
 [![Rust](https://img.shields.io/badge/Rust-2024-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![egui](https://img.shields.io/badge/UI-egui-d97757)](https://github.com/emilk/egui)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20KDE%20Wayland-1d99f3?logo=linux&logoColor=white)](#platforms)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20Windows-1d99f3)](#platforms)
 [![Release](https://img.shields.io/github/v/release/JohnHenrySpike/MiniToo-Studio?label=release)](https://github.com/JohnHenrySpike/MiniToo-Studio/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4c8a3f)](LICENSE)
 
@@ -48,25 +48,36 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
   weather get a five-day forecast for the city of the clock.
 - 🖥️ **Screen mirroring.** Pick a monitor or a window through the desktop portal and stream an
   area of it at up to 20 fps. The choice is remembered, so the dialog shows up only once.
-- ⏱️ **Live modes** that draw themselves and keep the speaker up to date:
-  clock (three faces, run by the speaker itself or with the weather from Open-Meteo), a five-day forecast, calm scenes (rain, fire, stars,
-  snow, aurora, sea), system monitor (CPU, GPU, RAM, VRAM, temperatures),
-  now playing (cover and track from any MPRIS player), Pomodoro, Claude Code statistics
-  (tokens, sessions and plan limits, six looks), GitHub Actions status and an audio spectrum
-  visualizer. Several modes can take turns in a
-  **rotation**.
+- 🎛️ **Studio.** Screens that draw themselves and keep the speaker up to date: a clock (three
+  faces, run by the speaker itself or with the weather from Open-Meteo), a five-day forecast, calm
+  scenes (rain, fire, stars, snow, aurora, sea), a landscape under the real sky of your city, a
+  clock of falling blocks, an aquarium that feels how hard the computer works, a system monitor
+  (CPU, GPU, RAM, VRAM, temperatures), GitHub Actions status and Claude Code statistics (tokens,
+  sessions and plan limits, six looks). Several can take turns in a **rotation**.
+- 📟 **Faces like old games.** A terminal, a shelter, a neon city, a campfire, a codec call and an
+  inventory, with the time, the weather and the load of the computer. Each has its colour and the
+  effects of an old tube. The **offline terminal** lives in the speaker's memory and goes on with
+  the computer off, with a line of your own.
+- 🎵 **Interactive modes.** Now playing (cover and track of the player), a turning record, song
+  lyrics (from lrclib.net, off until you turn them on), an audio spectrum visualizer, Pomodoro, a
+  stopwatch, a countdown, a scoreboard, a cat that lives with your computer, a reminder to drink
+  water, and coin and dice.
 - 🤖 **Claude Code status.** One click installs hooks into `~/.claude/settings.json`; from then on
   the speaker shows whether Claude is working, resting or **waiting for you** — with the project
   name and the question (“Allow Bash?”). 18 hand-drawn pixel animations, or your own GIF. Each
   status change comes with a short 8-bit tune from the speaker itself (when it is connected as audio), four to choose from per status.
 - 🔔 **Desktop notifications** as cards with the sender's icon, on top of whatever is showing.
-- 🔒 **Screen lock awareness.** When the computer locks, the speaker shows a clock and dims; after
-  unlocking everything comes back as it was.
-- 🔊 **Speaker control.** Brightness, volume, playback, screen on/off, clock sync, battery level
-  (via BlueZ) and the speaker's built-in screens and games.
+- 🔒 **Screen lock and night hours.** When the computer locks, the speaker shows a clock and dims;
+  after unlocking everything comes back as it was. At night it can dim by itself.
+- ⚙️ **Rules.** What the speaker shows, its volume and its brightness while a program is in front,
+  open or playing, and when the computer starts, locks, sleeps, wakes or shuts down.
+- 🔊 **Speaker control.** Brightness, volume, playback, screen on/off, clock sync, battery level and
+  the speaker's built-in screens and games. The sound of the computer over USB or Bluetooth, alarms
+  that ring with the computer off, and white noise.
+- ⌨️ **Global shortcuts** and a tray menu for what you use most.
 - 🧩 **Scriptable.** A local HTTP API and a command line: send a picture from a script, switch
   modes, push a notification card from your build.
-- 🌐 **English and Russian**, 24/12-hour time and date formats; translations are plain text files.
+- 🌐 **English, Spanish and Russian**, 24/12-hour time and date formats; translations are plain text files.
 - 🎨 **An interface that looks like the speaker**: plastic panels, keys with travel, pixel text,
   a beige and a night theme.
 
@@ -99,7 +110,7 @@ RFCOMM — no phone and no Divoom app — and turns that little screen into a de
 
 - A **Divoom MiniToo** and a Bluetooth adapter. Pairing is not required: the app connects to
   RFCOMM channel 1 by MAC address. **Settings → Speaker → Find** scans for it.
-- **Linux** with KDE Plasma on Wayland is the main target; see [Platforms](#platforms) for the rest.
+- **Linux** with KDE Plasma on Wayland, or **Windows**; see [Platforms](#platforms) for what each has.
 
 ### Download
 
@@ -177,7 +188,7 @@ The app listens on `127.0.0.1:47800` (local only; the port is configurable).
 |---|---|---|
 | `POST /show` | `{"path": "…", "fit": "crop\|fit\|stretch"}` | open a file and send it |
 | `POST /notify` | `{"app", "summary", "body", "icon"}` | show a notification card |
-| `POST /live/<id>` | — | show a live mode: `clock`, `weather`, `sysmon`, `nowplaying`, `atmosphere`, `pomodoro`, `stopwatch`, `countdown`, `scoreboard`, `claudestats`, `github`, `visualizer` |
+| `POST /live/<id>` | — | show a live mode: `clock`, `weather`, `terminal`, `terminal_own`, `shelter`, `neon`, `bonfire`, `codec`, `inventory`, `window`, `blocks`, `aquarium`, `atmosphere`, `sysmon`, `github`, `claudestats`, `nowplaying`, `vinyl`, `lyrics`, `pet`, `water`, `dice`, `pomodoro`, `stopwatch`, `countdown`, `scoreboard`, `visualizer` |
 | `POST /mode/<claude\|idle>` | — | give the screen to Claude, or release it |
 | `POST /state/<working\|alerting\|chilling>` | — | fake a Claude session in that state |
 | `POST /sound/<working\|alerting\|chilling>[/<id>]` | — | play that status sound (or sound `id`) on the speaker |
@@ -199,7 +210,7 @@ curl -X POST -d '{"app":"build","summary":"Build finished","body":"0 errors"}' \
 | Pictures, gallery, live modes, Claude, HTTP, CLI | ✅ | ✅ | ✅ |
 | Screen mirroring | portal + PipeWire | xcap | xcap |
 | Audio visualizer | PipeWire | cpal (loopback) | cpal (input) |
-| Now playing, notifications, lock screen, battery | D-Bus | — | — |
+| Now playing, notifications, lock screen, battery | D-Bus | ✅ | — |
 | Tray | StatusNotifierItem | tray-icon | tray-icon |
 | Rules per app | KWin script (KDE only) | ✅ | — |
 | Global shortcuts | KGlobalAccel (KDE only) | ✅ | — |
@@ -207,12 +218,12 @@ curl -X POST -d '{"app":"build","summary":"Build finished","body":"0 errors"}' \
 | Rules for sleep, wake and shutdown | logind | ✅ | — |
 | Start on login | `~/.config/autostart` | ✅ | — |
 
-Linux is tested on a real speaker. The Windows build is type-checked
-(`./build.sh --windows`) but not tried on a device yet; macOS is untested.
+Linux and Windows are tried on a real speaker; macOS is untested. There is no Windows download yet:
+build it with `cargo build --release`. `./build.sh --windows` type-checks it from Linux.
 
 ## Translations
 
-English and Russian are built in. To add a language, press **Settings → Language and formats →
+English, Spanish and Russian are built in. To add a language, press **Settings → Language and formats →
 Translations folder**, copy `en.lang.template` to `<code>.lang` and translate the lines you want —
 anything missing falls back to English. The format is described in
 [`locales/README.md`](locales/README.md).
